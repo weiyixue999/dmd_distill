@@ -321,6 +321,11 @@ class WanAttentionBlock(nn.Module):
         freqs,
         context,
         context_lens,
+        if_warp_cond=False,
+        current_block_idx=None,
+        warp_cond_embedder=None,
+        projed_rgb_latents=None,
+        projed_mask_latents=None,
     ):
         r"""
         Args:
@@ -334,6 +339,10 @@ class WanAttentionBlock(nn.Module):
         # with amp.autocast(dtype=torch.float32):
         e = (self.modulation + e).chunk(6, dim=1)
         # assert e[0].dtype == torch.float32
+
+        if if_warp_cond:
+            x = warp_cond_embedder.forward_projed_rgb(warp_cond_embedder.projed_rgb_fuser_list[current_block_idx], 
+                                                        projed_rgb_latents, x, projed_mask_latents)
 
         # self-attention
         y = self.self_attn(
@@ -494,6 +503,163 @@ class RegisterTokens(nn.Module):
         nn.init.normal_(self.register_tokens, std=0.02)
 
 
+class SiLUFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return x * torch.sigmoid(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, = ctx.saved_tensors
+        sig = torch.sigmoid(x)
+        return grad_output * (sig * (1 + x * (1 - sig)))
+
+class SiLU(torch.nn.Module):
+    def forward(self, x):
+        return SiLUFunction.apply(x)
+
+class GroupedMLP(torch.nn.Module):
+    def __init__(self, in_dim, hidden_dim, out_dim, num_groups=4):
+        super().__init__()
+        # 增加一个对 hidden_dim 的断言
+        assert in_dim % num_groups == 0, "in_dim must be divisible by num_groups"
+        assert hidden_dim % num_groups == 0, "hidden_dim must be divisible by num_groups"
+        assert out_dim % num_groups == 0, "out_dim must be divisible by num_groups"
+
+        self.in_group_dim = in_dim
+        self.hidden_group_dim = hidden_dim
+        self.out_group_dim = out_dim
+
+        self.linear1 = torch.nn.Conv1d(self.in_group_dim, self.hidden_group_dim, kernel_size=1, groups=num_groups)
+        self.linear2 = torch.nn.Conv1d(self.hidden_group_dim, self.out_group_dim, kernel_size=1, groups=num_groups)
+        self.act = SiLU()
+
+    def forward(self, x):
+        # x: (B, T, in_dim)
+        x = x.permute(0, 2, 1).contiguous() # B, in_dim, T
+        x = self.linear1(x)
+        x = self.act(x)
+        x = self.linear2(x)
+        x = x.permute(0, 2, 1).contiguous() # B, out_dim, T
+        return x
+
+class WarpCondEmbedder(torch.nn.Module):
+    def __init__(self, transformer):
+        super().__init__()
+        original_patch_embedding = transformer.patch_embedding
+        # the rest of module is for projected point map and rgb, included here in type_embedder for convenience, but nothing to do with it.
+        if transformer.config.in_dim == 48:
+            # if the transformer is  Wan2.2-5B TI2V, copy the original patch embedding
+            self.projed_rgb_patch_embedding = copy.deepcopy(original_patch_embedding)
+        elif transformer.config.in_dim == 36:
+            # if the transformer is Wan2.1-14B I2V or Wan2.1-1.3B I2V, copy the first 16 channels of the original patch embedding
+            self.projed_rgb_patch_embedding = torch.nn.Conv3d(16, transformer.patch_embedding.out_channels, kernel_size=transformer.patch_embedding.kernel_size, stride=transformer.patch_embedding.stride)
+            # copy from the first 16 channels of 36 channels, copy the original patch embedding
+            with torch.no_grad():
+                self.projed_rgb_patch_embedding.weight.data.copy_(
+                    original_patch_embedding.weight.data[:, :16, :, :, :]
+                )
+                self.projed_rgb_patch_embedding.bias.data.zero_()
+
+        # self.projed_mask_patch_embedding = copy.deepcopy(original_patch_embedding)
+        if transformer.config.out_dim == 48:
+            self.projed_mask_patch_embedding = torch.nn.Conv3d(1024, transformer.patch_embedding.out_channels, kernel_size=transformer.patch_embedding.kernel_size, stride=transformer.patch_embedding.stride)
+        else:
+            self.projed_mask_patch_embedding = torch.nn.Conv3d(256, transformer.patch_embedding.out_channels, kernel_size=transformer.patch_embedding.kernel_size, stride=transformer.patch_embedding.stride)
+
+        self.projed_mask_patch_embedding.weight.data.zero_()
+        self.projed_mask_patch_embedding.bias.data.zero_()
+
+        # split_blocks = len(transformer.blocks) // 4
+        # split_blocks = 13
+        if len(transformer.blocks) == 40:
+            split_blocks = 13
+            downsample_ratio = 4
+            group_num = 4
+        if len(transformer.blocks) == 30:
+            # split_blocks = len(transformer.blocks) // 2
+            # split_blocks = len(transformer.blocks)
+            # split_blocks = 20
+            split_blocks = 10
+            # downsample_ratio = 1
+            # group_num = 1
+            downsample_ratio = 1
+            group_num = 1
+
+
+        class Fuser(torch.nn.Module):
+            def __init__(self, ):
+                super().__init__()
+                C = transformer.patch_embedding.out_channels
+                self.layer_norm_in = torch.nn.LayerNorm(2*C)
+                # self.layer_norm_in_scale = torch.nn.LayerNorm(2*C)
+                # self.layer_norm_in_shift = torch.nn.LayerNorm(2*C)
+                # self.layer_norm_in_gate = torch.nn.LayerNorm(2*C)
+                # self.scale_proj = GroupedMLP(2*C, C, C, num_groups=1)
+                # self.shift_proj = GroupedMLP(2*C, C, C, num_groups=1)
+                # self.gate_proj = GroupedMLP(2*C, C, C, num_groups=1)
+                self.proj = GroupedMLP(2*C, C, 3*C, num_groups=1)
+                self.layer_norm = torch.nn.LayerNorm(transformer.patch_embedding.out_channels, elementwise_affine=False, eps=1e-6)
+
+                # self.scale_proj.linear2.weight.data.zero_()  # zero initialize the type embedder
+                # self.shift_proj.linear2.weight.data.zero_()  # zero initialize the type embedder
+                # self.gate_proj.linear2.weight.data.zero_()  # zero initialize the type embedder
+                # self.scale_proj.linear2.bias.data.zero_()  # zero initialize the type embedder
+                # self.shift_proj.linear2.bias.data.zero_()  # zero initialize the type embedder
+                # self.gate_proj.linear2.bias.data.zero_()  # zero initialize the type embedder
+                self.proj.linear2.weight.data.zero_()  # zero initialize the type embedder
+                self.proj.linear2.bias.data.zero_()  # zero initialize the type embedder
+                    
+            # @torch.compile
+            def forward(self, projed_ptmap, hidden_states_ptmap_noisy, projed_mask_latents):
+                if projed_mask_latents is None and projed_ptmap is None:
+                    # pseudo zero gradient to avoid empty gradient of DDP gather
+                    dummy = 0.0
+                    for p in self.layer_norm_in.parameters():
+                        dummy = dummy + p.mean() * 0.0
+                    for p in self.proj.parameters():
+                        dummy = dummy + p.mean() * 0.0
+                    hidden_states_ptmap_noisy = hidden_states_ptmap_noisy + dummy
+                    return hidden_states_ptmap_noisy
+                x = self.layer_norm_in(torch.cat([projed_ptmap, projed_mask_latents], dim=2))
+                # scale = self.scale_proj(self.layer_norm_in_scale(torch.cat([projed_ptmap, projed_mask_latents], dim=2)))
+                # shift = self.shift_proj(self.layer_norm_in_shift(torch.cat([projed_ptmap, projed_mask_latents], dim=2)))
+                # gate = self.gate_proj(self.layer_norm_in_gate(torch.cat([projed_ptmap, projed_mask_latents], dim=2)))
+                scale, shift, gate = self.proj(x).chunk(3, dim=-1)
+                gate = torch.tanh(gate)
+                # hidden_states_ptmap_noisy = hidden_states_ptmap_noisy + (self.layer_norm(hidden_states_ptmap_noisy) * (1. + scale) + shift) * gate
+                hidden_states_ptmap_noisy = hidden_states_ptmap_noisy + (self.layer_norm(projed_ptmap) * (1. + scale) + shift) * gate
+                return hidden_states_ptmap_noisy
+
+        self.projed_rgb_fuser_list = torch.nn.ModuleList([Fuser() for _ in range(split_blocks)])
+        for i in range(split_blocks, len(transformer.blocks)):
+            self.projed_rgb_fuser_list.append(torch.nn.Identity())
+
+        # # re-permute
+        # stride = 2
+        # end_idx = stride * split_blocks
+        # permute_idx = torch.zeros(len(transformer.blocks), dtype=torch.long)
+        # fuser_mask = [False] * len(transformer.blocks)
+        # fuser_mask[0:end_idx:stride] = [True] * len(fuser_mask[0:end_idx:stride])
+        # rest_mask = [not x for x in fuser_mask]
+        # permute_idx[fuser_mask] = torch.arange(len(permute_idx[fuser_mask]))
+        # permute_idx[rest_mask] = torch.arange(len(permute_idx[fuser_mask]), len(permute_idx))
+        # print(permute_idx)
+        # permute_idx = permute_idx.tolist()
+        # self.projed_ptmap_fuser_list = torch.nn.ModuleList([self.projed_ptmap_fuser_list[i] for i in permute_idx])
+        # self.projed_rgb_fuser_list = torch.nn.ModuleList([self.projed_rgb_fuser_list[i] for i in permute_idx])
+
+    def forward(self, type_indication, temb):
+        raise NotImplementedError("WarpCondEmbedder is not implemented")
+
+    def forward_projed_rgb(self, projed_rgb_fuser, projed_rgb, hidden_states_rgb_noisy, projed_mask_latents):
+        if isinstance(projed_rgb_fuser, torch.nn.Identity):
+            return hidden_states_rgb_noisy
+        return projed_rgb_fuser(projed_rgb, hidden_states_rgb_noisy, projed_mask_latents)
+
+
+
 class WanModel(ModelMixin, ConfigMixin):
     r"""
     Wan diffusion backbone supporting both text-to-video and image-to-video.
@@ -521,7 +687,8 @@ class WanModel(ModelMixin, ConfigMixin):
                  window_size=(-1, -1),
                  qk_norm=True,
                  cross_attn_norm=True,
-                 eps=1e-6):
+                 eps=1e-6,
+                 if_warp_cond=False):
         r"""
         Initialize the diffusion model backbone.
 
@@ -615,6 +782,14 @@ class WanModel(ModelMixin, ConfigMixin):
         if model_type == 'i2v':
             self.img_emb = MLPProj(1280, dim)
 
+
+        if if_warp_cond:
+            self.warp_cond_embedder = WarpCondEmbedder(self)
+            self.if_warp_cond = True
+        else:
+            self.warp_cond_embedder = None
+            self.if_warp_cond = False
+
         # initialize weights
         self.init_weights()
 
@@ -647,6 +822,8 @@ class WanModel(ModelMixin, ConfigMixin):
         gan_ca_blocks=None,
         clip_fea=None,
         y=None,
+        projed_rgb_latents=None,
+        projed_mask_latents=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -664,6 +841,10 @@ class WanModel(ModelMixin, ConfigMixin):
                 CLIP image features for image-to-video mode
             y (List[Tensor], *optional*):
                 Conditional video inputs for image-to-video mode, same shape as x
+            projed_rgb_latents (list[Tensor]):
+                List of projected RGB latents, each with shape [B, C, F, H, W]
+            projed_mask_latents (list[Tensor]):
+                List of projected mask latents, each with shape [B, C, F, H, W]
 
         Returns:
             List[Tensor]:
@@ -676,6 +857,7 @@ class WanModel(ModelMixin, ConfigMixin):
         if self.freqs.device != device:
             self.freqs = self.freqs.to(device)
 
+        # XWY
         if y is not None:
             x = [torch.cat([u.squeeze(0), v], dim=0) for u, v in zip(x, y)]
 
@@ -690,6 +872,23 @@ class WanModel(ModelMixin, ConfigMixin):
             torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))],
                       dim=1) for u in x
         ])
+
+        # process the warped control signals
+        if self.if_warp_cond:
+            if projed_rgb_latents is not None and projed_mask_latents is not None:
+                projed_rgb_latents = self.warp_cond_embedder.projed_rgb_patch_embedding(projed_rgb_latents)
+                projed_rgb_latents = projed_rgb_latents.flatten(2).transpose(1, 2)
+                projed_mask_latents = self.warp_cond_embedder.projed_mask_patch_embedding(projed_mask_latents)
+                projed_mask_latents = projed_mask_latents.flatten(2).transpose(1, 2)
+            else:
+                # pseudo zero gradient to avoid empty gradient of DDP gather
+                dummy = 0.0
+                for p in self.warp_cond_embedder.projed_rgb_patch_embedding.parameters():
+                    dummy = dummy + p.mean() * 0.0
+                for p in self.warp_cond_embedder.projed_mask_patch_embedding.parameters():
+                    dummy = dummy + p.mean() * 0.0
+                hidden_states = hidden_states + dummy
+
 
         # time embeddings
         # with amp.autocast(dtype=torch.float32):
@@ -718,7 +917,13 @@ class WanModel(ModelMixin, ConfigMixin):
             grid_sizes=grid_sizes,
             freqs=self.freqs,
             context=context,
-            context_lens=context_lens)
+            context_lens=context_lens,
+            if_warp_cond=self.if_warp_cond,
+            # current_block_idx=current_block_idx, # TODO (rcw): here should update during blocks loop instead of preset
+            warp_cond_embedder=self.warp_cond_embedder,
+            projed_rgb_latents=projed_rgb_latents,
+            projed_mask_latents=projed_mask_latents,
+            )
 
         def create_custom_forward(module):
             def custom_forward(*inputs, **kwargs):
@@ -738,6 +943,7 @@ class WanModel(ModelMixin, ConfigMixin):
 
         gan_idx = 0
         for ii, block in enumerate(self.blocks):
+            kwargs['current_block_idx'] = ii
             if torch.is_grad_enabled() and self.gradient_checkpointing:
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
@@ -921,3 +1127,55 @@ class WanModel(ModelMixin, ConfigMixin):
 
         # init output layer
         nn.init.zeros_(self.head.head.weight)
+
+
+# TODO (rcw): test forward
+if __name__ == "__main__":
+    model = WanModel.from_pretrained("/mnt/petrelfs/renchengwei/FramePack_test/finetrainers/ckpt/Wan2.1-Fun-V1.1-1.3B-InP/")
+    model.eval()
+    model.to("cuda")
+    print(model)
+
+    # test forward
+    with torch.no_grad():
+        x = torch.randn(16, 21, 28, 48).to("cuda")
+        y = torch.randn(20, 21, 28, 48).to("cuda")
+        projed_rgb_latents = torch.randn(1, 16, 21, 28, 48).to("cuda")
+        projed_mask_latents = torch.randn(1, 256, 21, 28, 48).to("cuda")
+        clip_fea = torch.randn(1, 257, 1280).to("cuda")
+        
+        # All the arguments for forward
+        # x,
+        # t,
+        # context,
+        # seq_len,
+        # classify_mode=False,
+        # concat_time_embeddings=False,
+        # register_tokens=None,
+        # cls_pred_branch=None,
+        # gan_ca_blocks=None,
+        # clip_fea=None,
+        # y=None,
+        # projed_rgb_latents=None,
+        # projed_mask_latents=None,
+        in_dict = {
+            "x": [x],
+            "y": [y],
+            "clip_fea": clip_fea,
+            "t": torch.tensor([1000]).to("cuda"),
+            "context": [torch.randn(32, 4096).to("cuda")],
+            "seq_len": 21 * (28 // 2) * (48 // 2),
+            "projed_rgb_latents": projed_rgb_latents,
+            "projed_mask_latents": projed_mask_latents,
+        }
+        out = model.forward(**in_dict)
+        print("Forward dict: ")
+        for k, v in in_dict.items():
+            if isinstance(v, list):
+                for i, vv in enumerate(v):
+                    print(f"{k}[{i}]: {vv.shape}")
+            elif isinstance(v, torch.Tensor):
+                print(f"{k}: {v.shape}")
+            else:
+                print(f"{k}: {v}")
+        print("Forward output: ", out.shape)

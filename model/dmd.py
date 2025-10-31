@@ -207,14 +207,15 @@ class DMD(SelfForcingModel):
             ), (original_latent.double() - grad.double()).detach(), reduction="mean")
         return dmd_loss, dmd_log_dict
 
+    # dmd loss for student model
     def generator_loss(
         self,
         image_or_video_shape,
-        conditional_dict: dict,
+        conditional_dict: dict, # text prompt
         unconditional_dict: dict,
-        clean_latent: torch.Tensor,
-        initial_latent: torch.Tensor = None,
-        clip_fea: torch.Tensor = None,
+        clean_latent: torch.Tensor, # None
+        initial_latent: torch.Tensor = None, # video的原本的latent
+        clip_fea: torch.Tensor = None, # 首帧img的clip_feature
         y: torch.Tensor = None
     ) -> Tuple[torch.Tensor, dict]:
         """
@@ -235,7 +236,7 @@ class DMD(SelfForcingModel):
         pred_image, gradient_mask, denoised_timestep_from, denoised_timestep_to = self._run_generator(
             image_or_video_shape=image_or_video_shape,
             conditional_dict=conditional_dict,
-            initial_latent=initial_latent,
+            initial_latent=initial_latent, # 这里好像用不到
             clip_fea=clip_fea,
             y=y
         )
@@ -255,7 +256,7 @@ class DMD(SelfForcingModel):
         del pred_image, gradient_mask, denoised_timestep_from, denoised_timestep_to
 
         return dmd_loss, dmd_log_dict
-
+    # critic loss for fake model
     def critic_loss(
         self,
         image_or_video_shape,

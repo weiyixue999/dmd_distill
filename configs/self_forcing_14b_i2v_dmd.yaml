@@ -3,7 +3,7 @@ i2v: true
 generator_fsdp_wrap_strategy: size
 real_score_fsdp_wrap_strategy: size
 fake_score_fsdp_wrap_strategy: size
-real_name: Wan2.1-I2V-14B-480P
+real_name: Wan2.1-I2V-14B-480P #与student一致即可
 fake_name: Wan2.1-I2V-14B-480P
 generator_type: bidirectional
 generator_name: Wan2.1-I2V-14B-480P
@@ -35,7 +35,7 @@ beta2: 0.999
 beta1_critic: 0.0
 beta2_critic: 0.999
 data_type: text_folder
-data_path: /data/mydataset/output_lmdb/
+data_path: /data/mydataset/output_lmdb/ # 构造好的lmdb文件夹
 batch_size: 1
 ema_weight: 0.99
 ema_start_step: 200

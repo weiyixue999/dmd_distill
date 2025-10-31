@@ -199,7 +199,7 @@ class WanDiffusionWrapper(torch.nn.Module):
     ):
         super().__init__()
         self.model_name = model_name
-        self.dim = 5120 if "14B" in model_name else 1536
+        self.dim = 5120 if "14B" in model_name else 1536 #1.3B 1536
 
         if is_causal:
             self.model = CausalWanModel.from_pretrained(

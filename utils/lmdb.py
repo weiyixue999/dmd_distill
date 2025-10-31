@@ -33,6 +33,7 @@ def process_data_dict(data_dict, seen_prompts):
     all_videos = []
     all_prompts = []
     for prompt, video in data_dict.items():
+
         if prompt in seen_prompts:
             continue
         else:
@@ -41,7 +42,6 @@ def process_data_dict(data_dict, seen_prompts):
         video = video.half().numpy()
         all_videos.append(video)
         all_prompts.append(prompt)
-
     if len(all_videos) == 0:
         print("no video found!")
         return {"latents": np.array([]), "prompts": np.array([])}

@@ -132,6 +132,7 @@ class Trainer:
         )
 
         # Step 3: Initialize the dataloader
+        # Todo(dataset): 确定数据集的内容：img/prompt/latent，还需要添加warped_imgs
         if self.config.i2v:
             dataset = ShardingLMDBDataset(config.data_path, max_pair=int(1e8))
         else:
@@ -308,7 +309,7 @@ class Trainer:
                 image_or_video_shape=image_or_video_shape,
                 conditional_dict=conditional_dict,
                 unconditional_dict=unconditional_dict,
-                clean_latent=clean_latent,
+                clean_latent=clean_latent, # 一直是None
                 initial_latent=image_latent if self.config.i2v else None,
                 clip_fea=clip_fea,
                 y=y

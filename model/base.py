@@ -26,10 +26,12 @@ class BaseModel(nn.Module):
                 self.denoising_step_list = timesteps[1000 - self.denoising_step_list]
 
     def _initialize_models(self, args, device):
+        # 读取config中的name
         self.real_model_name = getattr(args, "real_name", "Wan2.1-T2V-14B")
         self.fake_model_name = getattr(args, "fake_name", "Wan2.1-T2V-14B")
         self.generator_name = getattr(args, "generator_name", "Wan2.1-T2V-14B")
 
+        # generator/real/fake model的初始化
         self.generator = WanDiffusionWrapper(
             **getattr(args, "model_kwargs", {}),
             model_name=self.generator_name,

@@ -1,3 +1,6 @@
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from utils.wan_wrapper import WanVAEWrapper
 import torch.distributed as dist
 import imageio.v3 as iio
@@ -7,7 +10,7 @@ import argparse
 import torch
 import json
 import math
-import os
+
 import glob
 
 torch.set_grad_enabled(False)

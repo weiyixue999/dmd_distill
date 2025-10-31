@@ -147,11 +147,31 @@ class ShardingLMDBDataset(Dataset):
         img = Image.fromarray(img)
         img = TF.to_tensor(img).sub_(0.5).div_(0.5)
 
+        project_imgs = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            'project_imgs', np.uint8, local_idx,
+            shape=(480, 832, 3)
+        )
+
+        project_imgs = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            'project_masks', np.uint8, local_idx,
+            shape=(480, 832, 1)
+        )
+        # ToDO: img -> point_map -> condition
+        # 通过lmdb读取的： 单个lmdb结构 "prompts_idx":得到第idx个字符 "latents"， "img"同
         return {
-            "prompts": prompts,
-            "ode_latent": torch.tensor(latents, dtype=torch.float32),
-            "img": img
+            "prompts": prompts, # 字符
+            "project_imgs":project_imgs,
+            "project_masks":np.ones(),
+            # 感觉regression loss是为了缓解student模型没有见到过真实的数据
+            # 既然我们拥有现成的数据集，可以直接对video 进行vae encode来构造这个ode latent，得到的latent比teacher模型构造的还要好
+            "ode_latent": torch.tensor(latents, dtype=torch.float32), # 在这个框架下没有用到，DMD1中应该是用来算regression loss的。据说影响不大。
+            "img": img # video的首帧
         }
+    
+        # 保留regression的接口的话就需要先进行一下vae encode video
+        # 直接弃用regression loss就直接None就可以，self-forcing plus里面没有用到这个ode_latent
 
 
 class TextImagePairDataset(Dataset):

@@ -3,13 +3,15 @@ python create_lmdb_14b_shards.py \
 --data_path /mnt/localssd/wanx_14b_data \
 --lmdb_path /mnt/localssd/wanx_14B_shift-3.0_cfg-5.0_lmdb
 """
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tqdm import tqdm
 import numpy as np
 import argparse
 import torch
 import lmdb
 import glob
-import os
 import imageio
 from PIL import Image
 
@@ -33,6 +35,7 @@ def main():
                         required=True, help="path to lmdb")
     parser.add_argument("--num_shards", type=int,
                         default=16, help="num_shards")
+
 
     args = parser.parse_args()
 
@@ -138,6 +141,7 @@ def main():
         # write to lmdb file
         store_arrays_to_lmdb(envs[shard_id], data_dict, start_index=counters[shard_id])
         counters[shard_id] += len(data_dict['prompts'])
+        print(data_dict["latents"].shape)
         data_shape = data_dict["latents"].shape
         total_samples += 1
 
