@@ -4,9 +4,10 @@ import torch
 
 # 将路径添加到 Python 搜索路径
 sys.path.append("/mnt/petrelfs/renchengwei/Self-Forcing-Plus/modelPI3")
-
-from Pi3.Pi3.models.pi3 import Pi3
-from Pi3.Pi3.utils.basic import load_images_as_tensor
+import torchvision
+import torchvision.io as io
+from Pi3.pi3.models.pi3 import Pi3
+from Pi3.pi3.utils.basic import load_images_as_tensor
 from einops import rearrange
 import torch.nn.functional as F
 from transform import proj_pointmap_with_rgb_to_new_view, proj_pointmap_with_rgb_to_new_m_view, pointmap_src2dst, relpointmap2ndc, recover_focal_shift, proj_pointmap_with_rgb_to_new_m_view_efficient, pointmap_src2dst_efficient
@@ -16,62 +17,120 @@ import random
 import cv2
 import numpy as np
 
-def video_to_tensor(video_path, target_size=None):
+# def video_to_tensor(video_path, target_size=None):
+#     """
+#     将单个视频转换为形状为 (b=1, v, 3, h, w) 的PyTorch张量
+    
+#     参数:
+#         video_path: 视频文件路径
+#         target_size: 可选，元组 (h, w)，指定帧的目标尺寸，不指定则使用原始尺寸
+    
+#     返回:
+#         tensor: 形状为 (1, v, 3, h, w) 的张量，值范围 [0, 1]，数据类型为float32
+#         frame_count: 视频的总帧数
+#     """
+#     # 打开视频文件
+#     cap = cv2.VideoCapture(video_path)
+#     if not cap.isOpened():
+#         raise ValueError(f"无法打开视频文件: {video_path}")
+    
+#     frames = []
+#     while True:
+#         # 读取一帧
+#         ret, frame = cap.read()
+#         if not ret:
+#             break  # 读取完毕
+        
+#         # 转换BGR（OpenCV默认）为RGB
+#         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
+#         # 调整尺寸（如果指定）
+#         if target_size is not None:
+#             h, w = target_size
+#             frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
+        
+#         frames.append(frame)
+    
+#     cap.release()  # 释放资源
+#     frame_count = len(frames)
+#     if frame_count == 0:
+#         raise ValueError("视频中未读取到任何帧")
+    
+#     # 转换为numpy数组 (v, h, w, 3)
+#     frames_np = np.stack(frames, axis=0)
+    
+#     # 转换为PyTorch张量并调整维度顺序为 (v, 3, h, w)
+#     # 同时将值从 [0, 255] 归一化到 [0, 1]
+#     frames_tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).float() / 255.0
+    
+#     # 增加batch维度 (1, v, 3, h, w)
+#     final_tensor = frames_tensor.unsqueeze(0)
+#     return final_tensor
+import cv2
+import numpy as np
+import torch
+import random
+
+def video_to_tensor(video_path, target_size=None, target_frames=81):
     """
-    将单个视频转换为形状为 (b=1, v, 3, h, w) 的PyTorch张量
+    将单个视频转换为形状为 (b=1, v=81, 3, h, w) 的PyTorch张量。
+    若帧数不足81，则复制后几帧补齐；若帧数超过81，则随机丢弃多余帧。
     
     参数:
         video_path: 视频文件路径
-        target_size: 可选，元组 (h, w)，指定帧的目标尺寸，不指定则使用原始尺寸
+        target_size: 可选，(h, w)，指定帧的目标尺寸
+        target_frames: 目标帧数，默认81
     
     返回:
-        tensor: 形状为 (1, v, 3, h, w) 的张量，值范围 [0, 1]，数据类型为float32
-        frame_count: 视频的总帧数
+        tensor: 形状为 (1, target_frames, 3, h, w) 的张量，范围 [0, 1]，float32
+        frame_count: 原始视频的总帧数
     """
-    # 打开视频文件
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ValueError(f"无法打开视频文件: {video_path}")
     
     frames = []
     while True:
-        # 读取一帧
         ret, frame = cap.read()
         if not ret:
-            break  # 读取完毕
-        
-        # 转换BGR（OpenCV默认）为RGB
+            break
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        
-        # 调整尺寸（如果指定）
         if target_size is not None:
             h, w = target_size
             frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
-        
         frames.append(frame)
     
-    cap.release()  # 释放资源
+    cap.release()
     frame_count = len(frames)
+    
     if frame_count == 0:
         raise ValueError("视频中未读取到任何帧")
     
-    # 转换为numpy数组 (v, h, w, 3)
-    frames_np = np.stack(frames, axis=0)
+    # 调整帧数
+    if frame_count < target_frames:
+        # 复制最后几帧补齐
+        while len(frames) < target_frames:
+            frames.append(frames[-1])
+    elif frame_count > target_frames:
+        # 随机丢弃多余帧
+        selected_indices = sorted(random.sample(range(frame_count), target_frames))
+        frames = [frames[i] for i in selected_indices]
     
-    # 转换为PyTorch张量并调整维度顺序为 (v, 3, h, w)
-    # 同时将值从 [0, 255] 归一化到 [0, 1]
+    # 转换为张量
+    frames_np = np.stack(frames, axis=0)  # (v, h, w, 3)
     frames_tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).float() / 255.0
+    final_tensor = frames_tensor.unsqueeze(0)  # (1, v, 3, h, w)
     
-    # 增加batch维度 (1, v, 3, h, w)
-    final_tensor = frames_tensor.unsqueeze(0)
-    return final_tensor, frame_count
+    return final_tensor
+
 
 class Pi3_model():
-    def __init__(self):
-        self.device =  torch.device("cuda:0")
-        self.dtype = torch.bfloat16
-        self.warp_op_size = [224, 384]
-        self.pred_chunk_size = 4
+    def __init__(self, device=torch.device("cuda:0"), dtype = torch.bfloat16, warp_op_size = [224, 384]):
+        # self.device =  device
+        self.device = device
+        self.dtype = dtype
+        self.warp_op_size = warp_op_size
+        self.pred_chunk_size = 20
         self._prepare_Pi3_model()
 
     def _prepare_Pi3_model(self) -> None:
@@ -82,13 +141,23 @@ class Pi3_model():
         self.Pi3_model.requires_grad_(False)
         
     
-    def forward(self,data):
+    def forward(self,video):
         # Resize the map to fit the patch operation, the spatial dim should be divisible by 14
-        Pi3_in_images = data["video"].to(dtype=self.dtype, device=self.device) # b v 3 h w, [-1, 1]
-        first_frame = Pi3_in_images[:, 0] # b c h w
-        Pi3_in_images = Pi3_in_images * 0.5 + 0.5 # [-1, 1] to [0, 1]
+        # video = video_to_tensor(video_path, target_size=self.warp_op_size)
+        
+        # 我们这里拿到的就是0 - 1
+        Pi3_in_images = video.to(dtype=self.dtype, device=self.device) # b v 3 h w, [0, 1]
+        first_frame = Pi3_in_images[:, 0] # b c h w 
+        
+        # 原本的video是-1 - 1的
+        # Pi3_in_images = video.to(dtype=self.dtype, device=self.device) # b v 3 h w, [-1, 1]
+        # first_frame = Pi3_in_images[:, 0] # b c h w
+        # Pi3_in_images = Pi3_in_images * 0.5 + 0.5 # [-1, 1] to [0, 1]
 
         b, v_num_w_lc, _, h,w = Pi3_in_images.shape
+        # dobule check:
+        # if h != self.input_spatial_size[0] or w!=self.input_spatial_size[1]:
+        #     print("Waring: Different Size")
         self.input_spatial_size = [h,w]
         self.sample_size = [h,w]
         Pi3_width = 518
@@ -217,7 +286,8 @@ class Pi3_model():
             world_points1=ptmap_in,
             foreground_masking=True,
             boundary_mask=torch.ones_like(rgb_in[:, 0], device=rgb_in.device, dtype=torch.bool),
-            mesh_downsample_factor=4 if self.sample_size[0] < 480 else (8 if self.sample_size[0] < 720 else 16),
+            # mesh_downsample_factor=4 if self.sample_size[0] < 480 else (8 if self.sample_size[0] < 720 else 16),
+            mesh_downsample_factor=4 if self.warp_op_size[0] < 480 else (8 if self.warp_op_size[0] < 720 else 16),
         )
 
         if hasattr(self, "warp_op_size") and self.warp_op_size is not None:
@@ -229,10 +299,19 @@ class Pi3_model():
             projed_rgb = rearrange(projed_rgb, "(b v) c h w -> b c v h w", v=target_view_num)
             mask = rearrange(mask, "(b v) c h w -> b c v h w", v=target_view_num)
 
+        res = dict()
+        res["project_imgs"] = projed_rgb
+        res["project_masks"] = mask
+        res["first_frame"] = first_frame
+        return res 
+
+
 def main():
     P = Pi3_model()
-    data = dict()
-    data["video"] = video_to_tensor("/mnt/petrelfs/renchengwei/Self-Forcing-Plus/example_data2/videos_test/1.mp4")[0]
-    a,b = P.forward(data) 
+    video_path = "/mnt/petrelfs/renchengwei/Self-Forcing-Plus/example_data2/videos_test/1.mp4"
+    # 1 3 17 480 832
+    a,b,c = P.forward(video_path) 
+    print(a.shape,b.shape,c.shape)
 
-main()
+if __name__ == "__main__":
+    main() 

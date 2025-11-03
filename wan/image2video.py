@@ -97,6 +97,8 @@ class WanI2V:
 
         logging.info(f"Creating WanModel from {checkpoint_dir}")
         self.model = WanModel.from_pretrained(checkpoint_dir)
+        if hasattr(self.model, "warp_cond_embedder"):
+            self.model.warp_cond_embedder.to(self.param_dtype)
         self.model.eval().requires_grad_(False)
 
         if t5_fsdp or dit_fsdp or use_usp:

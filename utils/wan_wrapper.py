@@ -47,7 +47,7 @@ class WanTextEncoder(torch.nn.Module):
 
         for u, v in zip(context, seq_lens):
             u[v:] = 0.0  # set padding to 0.0
-
+        # print("context_shape:", context.shape)
         return {
             "prompt_embeds": context
         }
@@ -105,6 +105,7 @@ class WanVAEWrapper(torch.nn.Module):
         self.target_video_length = 81
 
     def encode(self, pixel):
+        # b c n h w
         device, dtype = pixel[0].device, self.dtype
         scale = [self.mean.to(device=device, dtype=dtype),
                  1.0 / self.std.to(device=device, dtype=dtype)]
@@ -116,8 +117,9 @@ class WanVAEWrapper(torch.nn.Module):
 
     def run_vae_encoder(self, img):
         # img = TF.to_tensor(img).sub_(0.5).div_(0.5).cuda()
+        # img = img.squeeze(0)
         img = img.to(torch.bfloat16).cuda()
-        h, w = img.shape[1:]
+        h, w = img.shape[1:] #224, 384 #
         lat_h = h // self.vae_stride[1]
         lat_w = w // self.vae_stride[2]
 
@@ -192,6 +194,7 @@ class WanDiffusionWrapper(torch.nn.Module):
     def __init__(
             self,
             model_name="Wan2.1-T2V-14B",
+            seq_len = 7056,
             timestep_shift=8.0,
             is_causal=False,
             local_attn_size=-1,
@@ -206,6 +209,8 @@ class WanDiffusionWrapper(torch.nn.Module):
                 f"wan_models/{model_name}/", local_attn_size=local_attn_size, sink_size=sink_size)
         else:
             self.model = WanModel.from_pretrained(f"wan_models/{model_name}/")
+            # HACK (rcw): WanModel init with torch.float32, here we force it to bfloat16 to avoid dtype mismatch. Should be fixed in the future.
+            self.model.to(torch.bfloat16)
         self.model.eval()
 
         # For non-causal diffusion, all frames share the same timestep
@@ -215,8 +220,9 @@ class WanDiffusionWrapper(torch.nn.Module):
             shift=timestep_shift, sigma_min=0.0, extra_one_step=True
         )
         self.scheduler.set_timesteps(1000, training=True)
-
-        self.seq_len = 32760  # [1, 21, 16, 60, 104]
+        # TODO(rcw): the original size for 480P, dont forget to change the seq_len when using other size
+        # self.seq_len = 32760  # [1, 21, 16, 60, 104]
+        self.seq_len = seq_len
         self.post_init()
 
     def enable_gradient_checkpointing(self) -> None:
@@ -306,7 +312,9 @@ class WanDiffusionWrapper(torch.nn.Module):
         aug_t: Optional[torch.Tensor] = None,
         cache_start: Optional[int] = None,
         clip_fea: Optional[torch.Tensor] = None,
-        y: Optional[torch.Tensor] = None
+        y: Optional[torch.Tensor] = None,
+        project_imgs: Optional[torch.Tensor] = None,
+        project_masks: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         prompt_embeds = conditional_dict["prompt_embeds"]
 
@@ -315,7 +323,7 @@ class WanDiffusionWrapper(torch.nn.Module):
             input_timestep = timestep[:, 0]
         else:
             input_timestep = timestep
-
+        # print(input_timestep,1111111111111111111111111111)
         logits = None
         # X0 prediction
         if kv_cache is not None:
@@ -328,7 +336,9 @@ class WanDiffusionWrapper(torch.nn.Module):
                 current_start=current_start,
                 cache_start=cache_start,
                 clip_fea=clip_fea,
-                y=y
+                y=y,
+                project_imgs = project_imgs,
+                project_masks = project_masks
             ).permute(0, 2, 1, 3, 4)
         else:
             if clean_x is not None:
@@ -340,7 +350,9 @@ class WanDiffusionWrapper(torch.nn.Module):
                     clean_x=clean_x.permute(0, 2, 1, 3, 4),
                     aug_t=aug_t,
                     clip_fea=clip_fea,
-                    y=y
+                    y=y,
+                    project_imgs = project_imgs,
+                    project_masks = project_masks
                 ).permute(0, 2, 1, 3, 4)
             else:
                 if classify_mode:
@@ -354,7 +366,9 @@ class WanDiffusionWrapper(torch.nn.Module):
                         gan_ca_blocks=self._gan_ca_blocks,
                         concat_time_embeddings=concat_time_embeddings,
                         clip_fea=clip_fea,
-                        y=y
+                        y=y,
+                        project_imgs = project_imgs,
+                        project_masks = project_masks
                     )
                     flow_pred = flow_pred.permute(0, 2, 1, 3, 4)
                 else:
@@ -363,7 +377,9 @@ class WanDiffusionWrapper(torch.nn.Module):
                         t=input_timestep, context=prompt_embeds,
                         seq_len=self.seq_len,
                         clip_fea=clip_fea,
-                        y=y
+                        y=y,
+                        project_imgs = project_imgs,
+                        project_masks = project_masks
                     ).permute(0, 2, 1, 3, 4)
 
         pred_x0 = self._convert_flow_pred_to_x0(
@@ -398,3 +414,14 @@ class WanDiffusionWrapper(torch.nn.Module):
         We can gradually add more methods here if needed.
         """
         self.get_scheduler()
+
+        # HACK (rcw): Due to FSDP parameter gathering strategy, we need to manually re-formulate the warp_cond_embedder to avoid accessing the submodules of it.
+        # condition in patchify layer
+        self.model.projed_rgb_patch_embedding = self.model.warp_cond_embedder.projed_rgb_patch_embedding
+        self.model.projed_mask_patch_embedding = self.model.warp_cond_embedder.projed_mask_patch_embedding
+
+        # block-wise FiLM-like conditioning layer
+        self.model.projed_rgb_fuser_list = self.model.warp_cond_embedder.projed_rgb_fuser_list
+
+        # del the original warp_cond_embedder
+        del self.model.warp_cond_embedder

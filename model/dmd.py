@@ -58,7 +58,9 @@ class DMD(SelfForcingModel):
         conditional_dict: dict, unconditional_dict: dict,
         normalization: bool = True,
         clip_fea = None,
-        y = None
+        y = None,
+        project_imgs: torch.Tensor = None,
+        project_masks:torch.Tensor = None
     ) -> Tuple[torch.Tensor, dict]:
         """
         Compute the KL grad (eq 7 in https://arxiv.org/abs/2311.18828).
@@ -79,7 +81,9 @@ class DMD(SelfForcingModel):
             conditional_dict=conditional_dict,
             timestep=timestep,
             clip_fea=clip_fea,
-            y=y
+            y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks
         )
 
         if self.fake_guidance_scale != 0.0:
@@ -88,7 +92,9 @@ class DMD(SelfForcingModel):
                 conditional_dict=unconditional_dict,
                 timestep=timestep,
                 clip_fea=clip_fea,
-                y=y
+                y=y,
+                project_imgs = project_imgs,
+                project_masks = project_masks
             )
             pred_fake_image = pred_fake_image_cond + (
                 pred_fake_image_cond - pred_fake_image_uncond
@@ -104,7 +110,9 @@ class DMD(SelfForcingModel):
             conditional_dict=conditional_dict,
             timestep=timestep,
             clip_fea=clip_fea,
-            y=y
+            y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks
         )
 
         _, pred_real_image_uncond = self.real_score(
@@ -112,7 +120,9 @@ class DMD(SelfForcingModel):
             conditional_dict=unconditional_dict,
             timestep=timestep,
             clip_fea=clip_fea,
-            y=y
+            y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks
         )
 
         pred_real_image = pred_real_image_cond + (
@@ -144,7 +154,9 @@ class DMD(SelfForcingModel):
         denoised_timestep_from: int = 0,
         denoised_timestep_to: int = 0,
         clip_fea: torch.Tensor = None,
-        y: torch.Tensor = None
+        y: torch.Tensor = None,
+        project_imgs: torch.Tensor = None,
+        project_masks: torch.Tensor = None
     ) -> Tuple[torch.Tensor, dict]:
         """
         Compute the DMD loss (eq 7 in https://arxiv.org/abs/2311.18828).
@@ -173,6 +185,7 @@ class DMD(SelfForcingModel):
                 self.num_frame_per_block,
                 uniform_timestep=True
             )
+            # print(timestep,11111111111111111111111111111111)
 
             # TODO:should we change it to `timestep = self.scheduler.timesteps[timestep]`?
             if self.timestep_shift > 1:
@@ -196,7 +209,9 @@ class DMD(SelfForcingModel):
                 conditional_dict=conditional_dict,
                 unconditional_dict=unconditional_dict,
                 clip_fea=clip_fea,
-                y=y
+                y=y,
+                project_imgs = project_imgs,
+                project_masks = project_masks
             )
 
         if gradient_mask is not None:
@@ -216,7 +231,9 @@ class DMD(SelfForcingModel):
         clean_latent: torch.Tensor, # None
         initial_latent: torch.Tensor = None, # video的原本的latent
         clip_fea: torch.Tensor = None, # 首帧img的clip_feature
-        y: torch.Tensor = None
+        y: torch.Tensor = None,
+        project_imgs: torch.Tensor= None,
+        project_masks: torch.Tensor= None
     ) -> Tuple[torch.Tensor, dict]:
         """
         Generate image/videos from noise and compute the DMD loss.
@@ -238,7 +255,9 @@ class DMD(SelfForcingModel):
             conditional_dict=conditional_dict,
             initial_latent=initial_latent, # 这里好像用不到
             clip_fea=clip_fea,
-            y=y
+            y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks
         )
 
         # Step 2: Compute the DMD loss
@@ -250,8 +269,11 @@ class DMD(SelfForcingModel):
             denoised_timestep_from=denoised_timestep_from,
             denoised_timestep_to=denoised_timestep_to,
             clip_fea=clip_fea,
-            y=y
+            y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks
         )
+        print("dmd_loss:", dmd_loss)
 
         del pred_image, gradient_mask, denoised_timestep_from, denoised_timestep_to
 
@@ -265,7 +287,9 @@ class DMD(SelfForcingModel):
         clean_latent: torch.Tensor,
         initial_latent: torch.Tensor = None,
         clip_fea: torch.Tensor = None,
-        y: torch.Tensor = None
+        y: torch.Tensor = None,
+        project_imgs: torch.Tensor = None,
+        project_masks: torch.Tensor = None
     ) -> Tuple[torch.Tensor, dict]:
         """
         Generate image/videos from noise and train the critic with generated samples.
@@ -289,7 +313,9 @@ class DMD(SelfForcingModel):
                 conditional_dict=conditional_dict,
                 initial_latent=initial_latent,
                 clip_fea=clip_fea,
-                y=y
+                y=y,
+                project_imgs = project_imgs,
+                project_masks = project_masks
             )
 
         # Step 2: Compute the fake prediction
@@ -322,7 +348,10 @@ class DMD(SelfForcingModel):
             conditional_dict=conditional_dict,
             timestep=critic_timestep,
             clip_fea=clip_fea,
-            y=y
+            y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks            
+            
         )
 
         # Step 3: Compute the denoising loss for the fake critic

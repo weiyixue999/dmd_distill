@@ -39,7 +39,7 @@ class BidirectionalTrainingPipeline(torch.nn.Module):
         dist.broadcast(indices, src=0)  # Broadcast the random indices to all ranks
         return indices.tolist()
 
-    def inference_with_trajectory(self, noise: torch.Tensor, clip_fea, y, **conditional_dict) -> torch.Tensor:
+    def inference_with_trajectory(self, noise: torch.Tensor, clip_fea, y, project_imgs, project_masks, **conditional_dict) -> torch.Tensor:
         """
         Perform inference on the given noise and text prompts.
         Inputs:
@@ -57,12 +57,14 @@ class BidirectionalTrainingPipeline(torch.nn.Module):
         exit_flags = self.generate_and_sync_list(num_denoising_steps, device=noise.device)
 
         # use the last n-1 timesteps to simulate the generator's input
+        # print("self.denoising_step_list",self.denoising_step_list)
         for index, current_timestep in enumerate(self.denoising_step_list):
             exit_flag = (index == exit_flags[0])
             timestep = torch.ones(
                 noise.shape[:2],
                 device=noise.device,
                 dtype=torch.int64) * current_timestep
+
             if not exit_flag:
                 with torch.no_grad():
                     _, denoised_pred = self.generator(
@@ -70,7 +72,9 @@ class BidirectionalTrainingPipeline(torch.nn.Module):
                         conditional_dict=conditional_dict,
                         timestep=timestep,
                         clip_fea=clip_fea,
-                        y=y
+                        y=y,
+                        project_imgs = project_imgs,
+                        project_masks = project_masks
                     )  # [B, F, C, H, W]
 
                     next_timestep = self.denoising_step_list[index + 1] * torch.ones(
@@ -87,7 +91,9 @@ class BidirectionalTrainingPipeline(torch.nn.Module):
                     conditional_dict=conditional_dict,
                     timestep=timestep,
                     clip_fea=clip_fea,
-                    y=y
+                    y=y,
+                    project_imgs = project_imgs,
+                    project_masks = project_masks
                 )  # [B, F, C, H, W]
                 break
 

@@ -119,7 +119,9 @@ class SelfForcingModel(BaseModel):
         conditional_dict: dict,
         initial_latent: torch.tensor = None,
         clip_fea: torch.Tensor = None,
-        y: torch.Tensor = None
+        y: torch.Tensor = None,
+        project_imgs: torch.Tensor= None,
+        project_masks: torch.Tensor= None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Optionally simulate the generator's input from noise using backward simulation
@@ -162,10 +164,11 @@ class SelfForcingModel(BaseModel):
         noise_shape[1] = num_generated_frames
 
         pred_image_or_video, denoised_timestep_from, denoised_timestep_to = self._consistency_backward_simulation(
-            noise=torch.randn(noise_shape,
-                              device=self.device, dtype=self.dtype),
+            noise=torch.randn(noise_shape,device=self.device, dtype=self.dtype),
             clip_fea=clip_fea,
             y=y,
+            project_imgs = project_imgs,
+            project_masks = project_masks,
             **conditional_dict
         )
         # Slice last 21 frames
@@ -201,6 +204,8 @@ class SelfForcingModel(BaseModel):
         noise: torch.Tensor,
         clip_fea: torch.Tensor,
         y: torch.Tensor,
+        project_imgs: torch.Tensor= None,
+        project_masks: torch.Tensor= None,
         **conditional_dict: dict
     ) -> torch.Tensor:
         """
@@ -219,7 +224,7 @@ class SelfForcingModel(BaseModel):
             self._initialize_inference_pipeline()
 
         return self.inference_pipeline.inference_with_trajectory(
-            noise=noise, clip_fea=clip_fea, y=y, **conditional_dict
+            noise=noise, clip_fea=clip_fea, y=y,project_imgs=project_imgs,project_masks=project_masks, **conditional_dict
         )
 
     def _initialize_inference_pipeline(self):

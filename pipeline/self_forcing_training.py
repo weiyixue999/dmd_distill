@@ -68,6 +68,8 @@ class SelfForcingTrainingPipeline:
             y: Optional[torch.Tensor] = None,
             initial_latent: Optional[torch.Tensor] = None,
             return_sim_step: bool = False,
+            project_imgs: Optional[torch.Tensor] = None,
+            project_masks: Optional[torch.Tensor] = None,
             **conditional_dict
     ) -> torch.Tensor:
         batch_size, num_frames, num_channels, height, width = noise.shape
