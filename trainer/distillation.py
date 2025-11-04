@@ -1,6 +1,6 @@
 import gc
 import logging
-from utils.dataset import OurCustomDataset_RE10K
+from utils.dataset import OurCustomDataset_RE10K,OurCustomDataset_RE10K_Valid
 from utils.dataset import ShardingLMDBDataset, cycle
 from utils.dataset import TextDataset, TextFolderDataset
 from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, launch_distributed_job
@@ -18,46 +18,40 @@ import time
 import os
 from einops import rearrange
 from modelPI3.PI3_cls import Pi3_model
+import numpy as np
+import imageio.v2 as imageio
 class Valider:
-    def __init__(self,config,generator,text_encoder,vae):
+    def __init__(self,config,generator,text_encoder,vae,teacher_generator):
         self.config = config
         # Step 1: Initialize all models
         self.generator = generator
+        self.teacher_generator = teacher_generator
         self.text_encoder = text_encoder
         self.vae = vae
         self.device  = next(generator.parameters()).device
         # Step 2: Initialize all bidirectional wan hyperparmeters
         self.scheduler = self.generator.get_scheduler()
         self.denoising_step_list = torch.tensor(
-            config.denoising_step_list, dtype=torch.long, device=self.device)
+            config.denoising_step_list, dtype=torch.long)
+        self.denoising_step_list_teacher = torch.tensor([i for i in range(1,1001)], dtype=torch.long)
         if self.denoising_step_list[-1] == 0:
             self.denoising_step_list = self.denoising_step_list[:-1]  # remove the zero timestep for inference
         if config.warp_denoising_step:
             timesteps = torch.cat((self.scheduler.timesteps.cpu(), torch.tensor([0], dtype=torch.float32)))
             self.denoising_step_list = timesteps[1000 - self.denoising_step_list]
-    def inference(self, noise, text_prompts)
-            """
-            Perform inference on the given noise and text prompts.
-            Inputs:
-                noise (torch.Tensor): The input noise tensor of shape
-                    (batch_size, num_frames, num_channels, height, width).
-                text_prompts (List[str]): The list of text prompts.
-            Outputs:
-                video (torch.Tensor): The generated video tensor of shape
-                    (batch_size, num_frames, num_channels, height, width). It is normalized to be in the range [0, 1].
-            """
-            conditional_dict = self.text_encoder(
-                text_prompts=text_prompts
-            )
-
-            # initial point
+            self.denoising_step_list_teacher = timesteps[1000 - self.denoising_step_list_teacher]
+        
+    def inference(self, noise, conditional_dict, clip_fea = None, y = None, project_imgs = None, project_masks = None):
             noisy_image_or_video = noise
-
-            # use the last n-1 timesteps to simulate the generator's input
+            start_time = time.time()
             for index, current_timestep in enumerate(self.denoising_step_list[:-1]):
                 _, pred_image_or_video = self.generator(
-                    noisy_image_or_video=noisy_image_or_video,
+                    noisy_image_or_video = noisy_image_or_video,
                     conditional_dict=conditional_dict,
+                    clip_fea=clip_fea,
+                    y=y,
+                    project_imgs = project_imgs, #None, # project_imgs,
+                    project_masks = project_masks, #None, # project_masks,
                     timestep=torch.ones(
                         noise.shape[:2], dtype=torch.long, device=noise.device) * current_timestep
                 )  # [B, F, C, H, W]
@@ -70,14 +64,47 @@ class Valider:
                     torch.randn_like(pred_image_or_video.flatten(0, 1)),
                     next_timestep.flatten(0, 1)
                 ).unflatten(0, noise.shape[:2])
-
+            end_time = time.time()
+            rank = torch.distributed.get_rank()
+            print(f"cuda:{rank}_generation_time:", end_time-start_time)
             video = self.vae.decode_to_pixel(pred_image_or_video)
             video = (video * 0.5 + 0.5).clamp(0, 1)
             return video
 
+    def inference_teacher(self,noise,conditional_dict, clip_fea = None, y = None, project_imgs = None, project_masks = None):
+            noisy_image_or_video = noise
+            start_time = time.time()
+            for index, current_timestep in enumerate(self.denoising_step_list_teacher[:-1]):
+                _, pred_image_or_video = self.generator(
+                    noisy_image_or_video = noisy_image_or_video,
+                    conditional_dict=conditional_dict,
+                    clip_fea=clip_fea,
+                    y=y,
+                    project_imgs = project_imgs,
+                    project_masks = project_masks,
+                    # noisy_image_or_video=noisy_image_or_video,
+                    # conditional_dict=conditional_dict,
+                    timestep=torch.ones(
+                        noise.shape[:2], dtype=torch.long, device=noise.device) * current_timestep
+                )  # [B, F, C, H, W]
+
+                next_timestep = self.denoising_step_list_teacher[index + 1] * torch.ones(
+                    noise.shape[:2], dtype=torch.long, device=noise.device)
+
+                noisy_image_or_video = self.scheduler.add_noise(
+                    pred_image_or_video.flatten(0, 1),
+                    torch.randn_like(pred_image_or_video.flatten(0, 1)),
+                    next_timestep.flatten(0, 1)
+                ).unflatten(0, noise.shape[:2])
+            end_time = time.time()
+            rank = torch.distributed.get_rank()
+            print(f"cuda:{rank}_teacher_generation_time:", end_time-start_time)
+            video = self.vae.decode_to_pixel(pred_image_or_video)
+            video = (video * 0.5 + 0.5).clamp(0, 1)
+            return video
 
 class Trainer:
-    def __init__(self, config,):
+    def __init__(self, config):
         self.config = config
         self.step = 0
 
@@ -164,6 +191,13 @@ class Trainer:
             cpu_offload=getattr(config, "text_encoder_cpu_offload", False)
         )
 
+        # TODO(xwy):valider
+        self.Valider = Valider(config = config,
+                               generator = self.model.generator,
+                               text_encoder=self.model.text_encoder,
+                               vae = self.model.vae,
+                               teacher_generator=self.model.real_score)
+
         if self.config.i2v:
             self.model.image_encoder = fsdp_wrap(
                 self.model.image_encoder,
@@ -199,7 +233,9 @@ class Trainer:
         # Step 3: Initialize the dataloader
         # Todo(dataset): 确定数据集的内容：img/prompt/latent，还需要添加warped_imgs
         if True:
-            dataset = OurCustomDataset_RE10K(config.data_path,warp_op_size = [224, 384])   
+            dataset = OurCustomDataset_RE10K(config.data_path,warp_op_size = [224, 384])  
+            # TODO(xwy):valid_ds
+            dataset_valid = OurCustomDataset_RE10K_Valid(config.data_path,warp_op_size = [224, 384])
         else:
             if self.config.i2v:
                 dataset = ShardingLMDBDataset(config.data_path, max_pair=int(1e8))
@@ -219,10 +255,18 @@ class Trainer:
             batch_size=config.batch_size,
             sampler=sampler,
             num_workers=8)
-
+        sampler_valid = torch.utils.data.distributed.DistributedSampler(
+            dataset_valid, shuffle=True, drop_last=True)
+        dataloader_valid = torch.utils.data.DataLoader(
+            dataset_valid,
+            batch_size=config.batch_size,
+            sampler=sampler_valid,
+            num_workers=8)
+        
         if dist.get_rank() == 0:
             print("DATASET SIZE %d" % len(dataset))
         self.dataloader = cycle(dataloader)
+        self.dataloader_valid = dataloader_valid
 
         ##############################################################################################################
         # 6. Set up EMA parameter containers
@@ -329,7 +373,64 @@ class Trainer:
             print("Model saved to", os.path.join(self.output_path,
                   f"checkpoint_model_{self.step:06d}", "model.pt"))
 
-    def fwdbwd_one_step(self, batch, train_generator):
+    def valid_one_step(self,idx,batch,TEACHER = False):
+        self.model.eval()  # prevent any randomness (e.g. dropout)
+        # Step 1: Get the next batch of text prompts
+        text_prompts = batch["prompts"]
+        video = batch["video"] 
+        Pir_result = self.Pi3.forward(video)
+        project_imgs, project_masks, first_frame = Pir_result["project_imgs"], Pir_result["project_masks"],Pir_result["first_frame"]
+        first_frame = first_frame.sub_(0.5).div_(0.5).cpu() # tensor:1 3 224 384 【-1 - 1】
+        batch["img"] = first_frame
+        batch_size = len(text_prompts)
+        image_or_video_shape = list(self.config.image_or_video_shape)
+        image_or_video_shape[0] = batch_size
+        # Step 2: Extract the conditional infos
+        with torch.no_grad():
+            conditional_dict = self.model.text_encoder(
+                text_prompts=text_prompts)
+            if not getattr(self, "unconditional_dict", None):
+                unconditional_dict = self.model.text_encoder(
+                    text_prompts=[self.config.negative_prompt] * batch_size)
+                unconditional_dict = {k: v.detach()
+                                      for k, v in unconditional_dict.items()}
+                self.unconditional_dict = unconditional_dict  # cache the unconditional_dict
+            else:
+                unconditional_dict = self.unconditional_dict
+            if self.config.i2v:
+                img = batch["img"].to(self.device).squeeze(0) # 3 224 384
+                clip_fea = self.model.image_encoder(img)
+                y = self.model.vae.run_vae_encoder(img)
+                # additional project condition
+                project_imgs = torch.stack(self.model.vae.encode(project_imgs),dim = 0)
+                project_mask_latents = rearrange(project_masks[:, :, 1:], "b c (v dv) (h dh) (w dw) -> b (c dv dh dw) v h w", dv=4, dh=8, dw=8)
+                project_mask_latents_first = rearrange(project_masks[:, :, :1], "b c (v dv) (h dh) (w dw) -> b (c dv dh dw) v h w", dv=1, dh=8, dw=8)
+                project_mask_latents_first = project_mask_latents_first.repeat(1, 4, 1, 1, 1)
+                project_mask_latents = torch.cat([project_mask_latents_first, project_mask_latents], dim=2)
+                project_masks = project_mask_latents
+            else:
+                clip_fea = None
+                y = None
+                project_imgs = None
+                project_masks = None
+
+            noise_shape = image_or_video_shape.copy()
+            noise=torch.randn(noise_shape,device=self.device, dtype=self.dtype)
+            if TEACHER:
+                video_tensor = self.Valider.inference_teacher(noise, conditional_dict, clip_fea = clip_fea, y = y, project_imgs = project_imgs, project_masks = project_masks) 
+            else:
+                video_tensor = self.Valider.inference(noise, conditional_dict, clip_fea = clip_fea, y = y, project_imgs = project_imgs, project_masks = project_masks) 
+            video = video_tensor.squeeze(0).permute(0, 2, 3, 1).cpu().numpy()
+            video = (video - video.min()) / (video.max() - video.min()) * 255
+            video = video.astype(np.uint8)
+            # 保存为 mp4
+            rank = torch.distributed.get_rank()
+            if TEACHER:
+                imageio.mimsave(f'logs/valid_videos_teacher_2/output_{rank}_{self.step}_{idx}.mp4', video, fps=25)
+            else:
+                imageio.mimsave(f'logs/valid_videos_2/output_{rank}_{self.step}_{idx}.mp4', video, fps=25)
+
+    def fwdbwd_one_step(self, batch, train_generator,VALID_GENERATOR):
         self.model.eval()  # prevent any randomness (e.g. dropout)
 
         if self.step % 20 == 0:
@@ -341,10 +442,6 @@ class Trainer:
         Pir_result = self.Pi3.forward(video)
         project_imgs, project_masks, first_frame = Pir_result["project_imgs"], Pir_result["project_masks"],Pir_result["first_frame"]
         first_frame = first_frame.sub_(0.5).div_(0.5).cpu() # tensor:1 3 224 384 【-1 - 1】
-        print(torch.max(project_imgs),torch.min(project_imgs))
-        print(torch.max(project_masks),torch.min(project_masks))
-        print(torch.max(first_frame),torch.min(first_frame))
-
         batch["img"] = first_frame
         if self.config.i2v:
             clean_latent = None
@@ -374,28 +471,31 @@ class Trainer:
                 unconditional_dict = self.unconditional_dict
 
             if self.config.i2v:
-                # print("img_shape:",batch["img"].shape)
                 img = batch["img"].to(self.device).squeeze(0) # 3 224 384
                 clip_fea = self.model.image_encoder(img)
                 y = self.model.vae.run_vae_encoder(img)
+                # additional project condition
                 project_imgs = torch.stack(self.model.vae.encode(project_imgs),dim = 0)
-                # print("projecct_imgs_latent_shape:",project_imgs.shape)
-                # print("projecct_masks_shape:", project_masks.shape)
-
                 project_mask_latents = rearrange(project_masks[:, :, 1:], "b c (v dv) (h dh) (w dw) -> b (c dv dh dw) v h w", dv=4, dh=8, dw=8)
                 project_mask_latents_first = rearrange(project_masks[:, :, :1], "b c (v dv) (h dh) (w dw) -> b (c dv dh dw) v h w", dv=1, dh=8, dw=8)
                 project_mask_latents_first = project_mask_latents_first.repeat(1, 4, 1, 1, 1)
                 project_mask_latents = torch.cat([project_mask_latents_first, project_mask_latents], dim=2)
-                # print("project_masks_latent_shape:",project_mask_latents.shape)
-                # 偷懒 全程使用project_masks作为名称
                 project_masks = project_mask_latents
-                # print("Step2_after_vae_latent:",project_imgs.dtype,project_masks.dtype)
-                # print("projectimg_latent_shape:",project_imgs[0].shape)
-                # project_masks = self.model.vae.run_vae_encode(project_masks)
             else:
                 clip_fea = None
                 y = None
-
+                project_imgs = None
+                project_masks = None
+            # if VALID_GENERATOR:
+            #     noise_shape = image_or_video_shape.copy()
+            #     noise=torch.randn(noise_shape,device=self.device, dtype=self.dtype)
+            #     video_tensor = self.Valider.inference(noise, conditional_dict, clip_fea = clip_fea, y = y, project_imgs = project_imgs, project_masks = project_masks) 
+            #     video = video_tensor.squeeze(0).permute(0, 2, 3, 1).cpu().numpy()
+            #     video = (video - video.min()) / (video.max() - video.min()) * 255
+            #     video = video.astype(np.uint8)
+            #     # 保存为 mp4
+            #     rank = torch.distributed.get_rank()
+            #     imageio.mimsave(f'output_{rank}.mp4', video, fps=25)
         # Step 3: Store gradients for the generator (if training the generator)
         if train_generator:
             generator_loss, generator_log_dict = self.model.generator_loss(
@@ -477,29 +577,34 @@ class Trainer:
 
     def train(self):
         start_step = self.step
-
+        # for idx,batch in enumerate(self.dataloader_valid):
+        #     _ = self.valid_one_step(idx,batch,TEACHER=True)
         while True:
             if self.is_main_process:
                 print(f"training step {self.step} ...")
             TRAIN_GENERATOR = self.step % self.config.dfake_gen_update_ratio == 0
-            Valid_GENERATOR = self.step % 50 == 0
+            VALID_GENERATOR = self.step % 50 == 0
             # Train the generator
             if TRAIN_GENERATOR:
                 self.generator_optimizer.zero_grad(set_to_none=True)
                 extras_list = []
                 batch = next(self.dataloader)
-                extra = self.fwdbwd_one_step(batch, True)
+                extra = self.fwdbwd_one_step(batch, True,VALID_GENERATOR = VALID_GENERATOR)
                 extras_list.append(extra)
                 generator_log_dict = merge_dict_list(extras_list)
                 self.generator_optimizer.step()
                 if self.generator_ema is not None:
                     self.generator_ema.update(self.model.generator)
+            if VALID_GENERATOR:
+                for idx,batch in enumerate(self.dataloader_valid):
+                    _ = self.valid_one_step(idx,batch)
+
 
             # Train the critic
             self.critic_optimizer.zero_grad(set_to_none=True)
             extras_list = []
             batch = next(self.dataloader)
-            extra = self.fwdbwd_one_step(batch, False)
+            extra = self.fwdbwd_one_step(batch, False,VALID_GENERATOR = VALID_GENERATOR)
             extras_list.append(extra)
             critic_log_dict = merge_dict_list(extras_list)
             self.critic_optimizer.step()

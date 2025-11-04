@@ -340,7 +340,7 @@ class WanAttentionBlock(nn.Module):
         e = (self.modulation + e).chunk(6, dim=1)
         # assert e[0].dtype == torch.float32
 
-        if if_warp_cond and cond_process_layer is not None:
+        if if_warp_cond and cond_process_layer is not None and projed_rgb_latents is not None and projed_mask_latents is not None:
             x = cond_process_layer(projed_rgb_latents, x, projed_mask_latents)
             # print("Step5_keypoints_attention:",projed_rgb_latents.dtype,x.dtype )
             # x = x.to(torch.bfloat16)
@@ -790,7 +790,6 @@ class WanModel(ModelMixin, ConfigMixin):
         else:
             self.warp_cond_embedder = None
             self.if_warp_cond = False
-
         self.gradient_checkpointing = False
 
     def _set_gradient_checkpointing(self, module, value=False):
@@ -886,14 +885,14 @@ class WanModel(ModelMixin, ConfigMixin):
                 projed_rgb_latents = projed_rgb_latents.flatten(2).transpose(1, 2)
                 projed_mask_latents = self.projed_mask_patch_embedding(projed_mask_latents) # xwy:need: .to(torch.float32)
                 projed_mask_latents = projed_mask_latents.flatten(2).transpose(1, 2)
-            else:
-                # pseudo zero gradient to avoid empty gradient of DDP gather
-                dummy = 0.0
-                for p in self.warp_cond_embedder.projed_rgb_patch_embedding.parameters():
-                    dummy = dummy + p.mean() * 0.0
-                for p in self.warp_cond_embedder.projed_mask_patch_embedding.parameters():
-                    dummy = dummy + p.mean() * 0.0
-                hidden_states = hidden_states + dummy
+            # else:
+            #     # pseudo zero gradient to avoid empty gradient of DDP gather
+            #     dummy = 0.0
+            #     for p in self.warp_cond_embedder.projed_rgb_patch_embedding.parameters():
+            #         dummy = dummy + p.mean() * 0.0
+            #     for p in self.warp_cond_embedder.projed_mask_patch_embedding.parameters():
+            #         dummy = dummy + p.mean() * 0.0
+            #     hidden_states = hidden_states + dummy
 
 
         # time embeddings

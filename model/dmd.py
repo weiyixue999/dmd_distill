@@ -86,6 +86,7 @@ class DMD(SelfForcingModel):
             project_masks = project_masks
         )
 
+        # guidance_scale = 0.0 in our dmd forward process
         if self.fake_guidance_scale != 0.0:
             _, pred_fake_image_uncond = self.fake_score(
                 noisy_image_or_video=noisy_image_or_video,
@@ -93,8 +94,8 @@ class DMD(SelfForcingModel):
                 timestep=timestep,
                 clip_fea=clip_fea,
                 y=y,
-                project_imgs = project_imgs,
-                project_masks = project_masks
+                project_imgs = None,
+                project_masks = None
             )
             pred_fake_image = pred_fake_image_cond + (
                 pred_fake_image_cond - pred_fake_image_uncond
@@ -121,8 +122,8 @@ class DMD(SelfForcingModel):
             timestep=timestep,
             clip_fea=clip_fea,
             y=y,
-            project_imgs = project_imgs,
-            project_masks = project_masks
+            project_imgs = None,
+            project_masks = None
         )
 
         pred_real_image = pred_real_image_cond + (
@@ -273,7 +274,7 @@ class DMD(SelfForcingModel):
             project_imgs = project_imgs,
             project_masks = project_masks
         )
-        print("dmd_loss:", dmd_loss)
+        # print("dmd_loss:", dmd_loss)
 
         del pred_image, gradient_mask, denoised_timestep_from, denoised_timestep_to
 
