@@ -368,8 +368,8 @@ class OurCustomDataset_RE10K(Dataset):
 
 class OurCustomDataset_RE10K_Valid(Dataset):
     def __init__(self,data_path,device=torch.device("cuda:0"), dtype = torch.bfloat16,warp_op_size = [224, 384],target_frame_num = 81):
-        self.data_path = data_path
-        self.json_path = os.path.join(data_path,"annotations","train.json")
+        self.data_path = "/mnt/petrelfs/renchengwei/Self-Forcing-Plus/valid_data" #data_path
+        self.json_path = os.path.join(self.data_path,"annotations","train.json")
         # self.Pi3_model = Pi3_model(device=device,dtype=dtype,warp_op_size = warp_op_size)
         self.target_img_size = warp_op_size
         self.target_frame_num = target_frame_num
@@ -435,7 +435,7 @@ class OurCustomDataset_RE10K_Valid(Dataset):
     def _json_load(self):
         with open(self.json_path, "r", encoding="utf-8") as f:
             self.meta_data = json.load(f)
-            self.meta_data = self.meta_data[-10:]
+            # self.meta_data = self.meta_data[-10:]
             # print(len(self.meta_data))
     def _pre_compute_warp(self):
         for i in tqdm(range(len(self.meta_data)), desc="Precompute Warp Result"):
@@ -461,21 +461,6 @@ class OurCustomDataset_RE10K_Valid(Dataset):
             "video": video,
             "ode_latent": 0, # dummy
         }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def cycle(dl):

@@ -796,5 +796,8 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         noisy_samples = alpha_t * original_samples + sigma_t * noise
         return noisy_samples
 
+    def reset_step_index(self):
+        self._step_index = None
+
     def __len__(self):
         return self.config.num_train_timesteps

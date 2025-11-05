@@ -126,7 +126,7 @@ class DMD(SelfForcingModel):
             project_masks = None
         )
 
-        pred_real_image = pred_real_image_cond + (
+        pred_real_image = pred_real_image_uncond + (
             pred_real_image_cond - pred_real_image_uncond
         ) * self.real_guidance_scale
 
@@ -186,7 +186,6 @@ class DMD(SelfForcingModel):
                 self.num_frame_per_block,
                 uniform_timestep=True
             )
-            # print(timestep,11111111111111111111111111111111)
 
             # TODO:should we change it to `timestep = self.scheduler.timesteps[timestep]`?
             if self.timestep_shift > 1:

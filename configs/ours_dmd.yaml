@@ -18,7 +18,7 @@ denoising_step_list:
 warp_denoising_step: true # need to remove - 0 in denoising_step_list if warp_denoising_step is true
 ts_schedule: false
 num_train_timestep: 1000
-timestep_shift: 5.0
+timestep_shift: 3.0
 guidance_scale: 5.0
 denoising_loss_type: flow
 mixed_precision: true

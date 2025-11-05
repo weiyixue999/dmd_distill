@@ -1,5 +1,5 @@
 export MASTER_ADDR=localhost
-export MASTER_PORT=29500
+export MASTER_PORT=29300
 torchrun --nnodes=1 --nproc_per_node=2 \
 --rdzv_id=5235 \
 --rdzv_backend=c10d \

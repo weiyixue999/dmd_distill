@@ -20,6 +20,9 @@ from einops import rearrange
 from modelPI3.PI3_cls import Pi3_model
 import numpy as np
 import imageio.v2 as imageio
+from wan.utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
+                               get_sampling_sigmas, retrieve_timesteps)
+from wan.utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 class Valider:
     def __init__(self,config,generator,text_encoder,vae,teacher_generator):
         self.config = config
@@ -29,23 +32,32 @@ class Valider:
         self.text_encoder = text_encoder
         self.vae = vae
         self.device  = next(generator.parameters()).device
-        # Step 2: Initialize all bidirectional wan hyperparmeters
-        self.scheduler = self.generator.get_scheduler()
-        self.denoising_step_list = torch.tensor(
-            config.denoising_step_list, dtype=torch.long)
-        self.denoising_step_list_teacher = torch.tensor([i for i in range(1,1001)], dtype=torch.long)
-        if self.denoising_step_list[-1] == 0:
-            self.denoising_step_list = self.denoising_step_list[:-1]  # remove the zero timestep for inference
-        if config.warp_denoising_step:
-            timesteps = torch.cat((self.scheduler.timesteps.cpu(), torch.tensor([0], dtype=torch.float32)))
-            self.denoising_step_list = timesteps[1000 - self.denoising_step_list]
-            self.denoising_step_list_teacher = timesteps[1000 - self.denoising_step_list_teacher]
+        unconditional_dict = self.text_encoder(
+            text_prompts=[self.config.negative_prompt] * self.config.batch_size)
+        unconditional_dict = {k: v.detach()
+                                for k, v in unconditional_dict.items()}
+        self.unconditional_dict = unconditional_dict  # cache the unconditional_dict
+
+        # # Step 2: Initialize all bidirectional wan hyperparmeters
+        # self.denoising_step_list = torch.tensor(
+        #     config.denoising_step_list, dtype=torch.long)
+        # self.scheduler = self.generator.get_scheduler()
+        # if self.denoising_step_list[-1] == 0:
+        #     self.denoising_step_list = self.denoising_step_list[:-1]  # remove the zero timestep for inference
+        # if config.warp_denoising_step:
+        #     timesteps = torch.cat((self.scheduler.timesteps.cpu(), torch.tensor([0], dtype=torch.float32)))
+        #     self.denoising_step_list = timesteps[1000 - self.denoising_step_list]
         
     def inference(self, noise, conditional_dict, clip_fea = None, y = None, project_imgs = None, project_masks = None):
+            # TODO(xwy):for wan1.3B-distill, using unipc scheduler and it's inference pipeline
+            # How to change it into the init//
+            self.scheduler = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=self.config.timestep_shift, prediction_type="flow_prediction")
+            self.scheduler.set_timesteps(4, device=self.device)
+            self.timesteps = self.scheduler.timesteps
             noisy_image_or_video = noise
             start_time = time.time()
-            for index, current_timestep in enumerate(self.denoising_step_list[:-1]):
-                _, pred_image_or_video = self.generator(
+            for index, current_timestep in enumerate(self.timesteps):
+                pred_image_or_video_cur,_ = self.generator(
                     noisy_image_or_video = noisy_image_or_video,
                     conditional_dict=conditional_dict,
                     clip_fea=clip_fea,
@@ -56,51 +68,75 @@ class Valider:
                         noise.shape[:2], dtype=torch.long, device=noise.device) * current_timestep
                 )  # [B, F, C, H, W]
 
-                next_timestep = self.denoising_step_list[index + 1] * torch.ones(
-                    noise.shape[:2], dtype=torch.long, device=noise.device)
+                noisy_image_or_video = self.scheduler.step(
+                    pred_image_or_video_cur,
+                    current_timestep,
+                    noisy_image_or_video,
+                    return_dict=False)[0]
+                # next_timestep = self.denoising_step_list[index + 1] * torch.ones(
+                #     noise.shape[:2], dtype=torch.long, device=noise.device)
 
-                noisy_image_or_video = self.scheduler.add_noise(
-                    pred_image_or_video.flatten(0, 1),
-                    torch.randn_like(pred_image_or_video.flatten(0, 1)),
-                    next_timestep.flatten(0, 1)
-                ).unflatten(0, noise.shape[:2])
+                # noisy_image_or_video = self.scheduler.add_noise(
+                #     pred_image_or_video.flatten(0, 1),
+                #     torch.randn_like(pred_image_or_video.flatten(0, 1)),
+                #     next_timestep.flatten(0, 1)
+                # ).unflatten(0, noise.shape[:2])
             end_time = time.time()
             rank = torch.distributed.get_rank()
             print(f"cuda:{rank}_generation_time:", end_time-start_time)
-            video = self.vae.decode_to_pixel(pred_image_or_video)
+            video = self.vae.decode_to_pixel(noisy_image_or_video)
             video = (video * 0.5 + 0.5).clamp(0, 1)
             return video
 
     def inference_teacher(self,noise,conditional_dict, clip_fea = None, y = None, project_imgs = None, project_masks = None):
+            # TODO(xwy):for wan1.3B, using unipc scheduler and it's inference pipeline
+            self.scheduler_teacher = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=self.config.timestep_shift, prediction_type="flow_prediction")
+            self.scheduler_teacher.set_timesteps(50, device=self.device)
+            self.timesteps_teacher = self.scheduler_teacher.timesteps
             noisy_image_or_video = noise
             start_time = time.time()
-            for index, current_timestep in enumerate(self.denoising_step_list_teacher[:-1]):
-                _, pred_image_or_video = self.generator(
+            for index, current_timestep in enumerate(self.timesteps_teacher):
+                # condition
+                pred_image_or_video_cond,_ = self.teacher_generator(
                     noisy_image_or_video = noisy_image_or_video,
                     conditional_dict=conditional_dict,
                     clip_fea=clip_fea,
                     y=y,
                     project_imgs = project_imgs,
                     project_masks = project_masks,
-                    # noisy_image_or_video=noisy_image_or_video,
-                    # conditional_dict=conditional_dict,
                     timestep=torch.ones(
                         noise.shape[:2], dtype=torch.long, device=noise.device) * current_timestep
                 )  # [B, F, C, H, W]
 
-                next_timestep = self.denoising_step_list_teacher[index + 1] * torch.ones(
-                    noise.shape[:2], dtype=torch.long, device=noise.device)
+                # uncondition
+                pred_image_or_video_uncond,_ = self.teacher_generator(
+                    noisy_image_or_video = noisy_image_or_video,
+                    conditional_dict=self.unconditional_dict,
+                    clip_fea=clip_fea,
+                    y=y,
+                    project_imgs = None,
+                    project_masks = None,
+                    timestep=torch.ones(
+                        noise.shape[:2], dtype=torch.long, device=noise.device) * current_timestep
+                )  
 
-                noisy_image_or_video = self.scheduler.add_noise(
-                    pred_image_or_video.flatten(0, 1),
-                    torch.randn_like(pred_image_or_video.flatten(0, 1)),
-                    next_timestep.flatten(0, 1)
-                ).unflatten(0, noise.shape[:2])
+                # cfg
+                pred_image_or_video_cur = pred_image_or_video_uncond + (
+                    pred_image_or_video_cond - pred_image_or_video_uncond
+                ) * self.config.guidance_scale
+
+                noisy_image_or_video = self.scheduler_teacher.step(
+                    pred_image_or_video_cur,
+                    current_timestep,
+                    noisy_image_or_video,
+                    return_dict=False)[0]
+
             end_time = time.time()
             rank = torch.distributed.get_rank()
             print(f"cuda:{rank}_teacher_generation_time:", end_time-start_time)
-            video = self.vae.decode_to_pixel(pred_image_or_video)
+            video = self.vae.decode_to_pixel(noisy_image_or_video)
             video = (video * 0.5 + 0.5).clamp(0, 1)
+            self.scheduler_teacher.reset_step_index() # 初始化step_index，以便下一条视频继续推理
             return video
 
 class Trainer:
@@ -426,9 +462,9 @@ class Trainer:
             # 保存为 mp4
             rank = torch.distributed.get_rank()
             if TEACHER:
-                imageio.mimsave(f'logs/valid_videos_teacher_2/output_{rank}_{self.step}_{idx}.mp4', video, fps=25)
+                imageio.mimsave(f'logs/valid_videos_teacher_3/output_{rank}_{self.step}_{idx}.mp4', video, fps=25)
             else:
-                imageio.mimsave(f'logs/valid_videos_2/output_{rank}_{self.step}_{idx}.mp4', video, fps=25)
+                imageio.mimsave(f'logs/valid_videos_3/output_{rank}_{self.step}_{idx}.mp4', video, fps=25)
 
     def fwdbwd_one_step(self, batch, train_generator,VALID_GENERATOR):
         self.model.eval()  # prevent any randomness (e.g. dropout)
@@ -577,13 +613,13 @@ class Trainer:
 
     def train(self):
         start_step = self.step
-        # for idx,batch in enumerate(self.dataloader_valid):
-        #     _ = self.valid_one_step(idx,batch,TEACHER=True)
+        for idx,batch in enumerate(self.dataloader_valid):
+            _ = self.valid_one_step(idx,batch,TEACHER=True)
         while True:
             if self.is_main_process:
                 print(f"training step {self.step} ...")
             TRAIN_GENERATOR = self.step % self.config.dfake_gen_update_ratio == 0
-            VALID_GENERATOR = self.step % 50 == 0
+            VALID_GENERATOR = self.step % 200 == 0
             # Train the generator
             if TRAIN_GENERATOR:
                 self.generator_optimizer.zero_grad(set_to_none=True)
