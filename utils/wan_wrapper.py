@@ -3,15 +3,16 @@ import types
 from typing import List, Optional
 import torch
 from torch import nn
-
+import copy
 from utils.scheduler import SchedulerInterface, FlowMatchScheduler
 from wan.modules.tokenizers import HuggingfaceTokenizer
-from wan.modules.model import WanModel, RegisterTokens, GanAttentionBlock
+from wan.modules.model import WanModel, RegisterTokens, GanAttentionBlock,WarpCondEmbedder
 from wan.modules.vae import _video_vae
 from wan.modules.t5 import umt5_xxl
 from wan.modules.clip import CLIPModel
 from wan.modules.causal_model import CausalWanModel
-
+from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, launch_distributed_job
+import torch.distributed as dist
 
 class WanTextEncoder(torch.nn.Module):
     def __init__(self, model_name="Wan2.1-T2V-14B") -> None:
@@ -125,7 +126,7 @@ class WanVAEWrapper(torch.nn.Module):
 
         msk = torch.ones(
             1,
-            self.target_video_length,
+            self.target_video_length, # 81
             lat_h,
             lat_w,
             device=torch.device("cuda"),
@@ -145,6 +146,8 @@ class WanVAEWrapper(torch.nn.Module):
                 ).cuda()
             ],
         )[0]
+        # msk 4 21 28 48 
+        # print(vae_encode_out.shape) # torch.Size([16, 21, 28, 48]) 
         vae_encode_out = torch.concat([msk, vae_encode_out]).to(torch.bfloat16)
         return [vae_encode_out]
 
@@ -198,11 +201,13 @@ class WanDiffusionWrapper(torch.nn.Module):
             timestep_shift=8.0,
             is_causal=False,
             local_attn_size=-1,
-            sink_size=0
+            sink_size=0,
+            if_warp_condition=True
     ):
         super().__init__()
         self.model_name = model_name
         self.dim = 5120 if "14B" in model_name else 1536 #1.3B 1536
+        self.if_warp_condition = if_warp_condition
 
         if is_causal:
             self.model = CausalWanModel.from_pretrained(
@@ -323,7 +328,6 @@ class WanDiffusionWrapper(torch.nn.Module):
             input_timestep = timestep[:, 0]
         else:
             input_timestep = timestep
-        # print(input_timestep,1111111111111111111111111111)
         logits = None
         # X0 prediction
         if kv_cache is not None:
@@ -417,11 +421,71 @@ class WanDiffusionWrapper(torch.nn.Module):
 
         # HACK (rcw): Due to FSDP parameter gathering strategy, we need to manually re-formulate the warp_cond_embedder to avoid accessing the submodules of it.
         # condition in patchify layer
-        self.model.projed_rgb_patch_embedding = self.model.warp_cond_embedder.projed_rgb_patch_embedding
-        self.model.projed_mask_patch_embedding = self.model.warp_cond_embedder.projed_mask_patch_embedding
+        if self.if_warp_condition:
+            self.model.projed_rgb_patch_embedding = self.model.warp_cond_embedder.projed_rgb_patch_embedding
+            self.model.projed_mask_patch_embedding = self.model.warp_cond_embedder.projed_mask_patch_embedding
 
-        # block-wise FiLM-like conditioning layer
-        self.model.projed_rgb_fuser_list = self.model.warp_cond_embedder.projed_rgb_fuser_list
+            # block-wise FiLM-like conditioning layer
+            self.model.projed_rgb_fuser_list = self.model.warp_cond_embedder.projed_rgb_fuser_list
+        else:
+            self.model.projed_rgb_patch_embedding = None
+            self.model.projed_mask_patch_embedding = None
+            self.model.projed_rgb_fuser_list = None
 
         # del the original warp_cond_embedder
-        del self.model.warp_cond_embedder
+        if self.if_warp_condition:
+            del self.model.warp_cond_embedder
+    
+    # I don't know the best strategy... for post_init have delete the self.model.warp_cond_embedder
+    def transfer_for_save(self):
+        model = self.model
+        # if hasattr(model, "module"):
+        #     model = model.module  # unwrap FSDP
+        # merge projed_rgb_patch_embedding, projed_mask_patch_embedding, projed_rgb_fuser_list -> warp_cond_embedder.projed_rgb_patch_embedding, warp_cond_embedder....
+        
+        # 可以直接读，但是是在每个GPU上分别读，每个rank只能读取一部分参数，且是flatten的 
+        # state_rgb = model.projed_rgb_patch_embedding.state_dict()
+        # state_mask = model.projed_mask_patch_embedding.state_dict()
+        # state_fuser_list = model.projed_rgb_fuser_list.state_dict()
+
+        # 这个不行，submodule没有被fsdp直接包装
+        # state_rgb = fsdp_state_dict(model.projed_rgb_patch_embedding)
+        # state_mask = fsdp_state_dict(model.projed_mask_patch_embedding)
+        # state_fuser_list = fsdp_state_dict(model.projed_rgb_fuser_list.state_dict())
+
+        # 可能的一种方案，但遇到了直接读一样的问题
+        full_state_dict = fsdp_state_dict(self)
+        # 提取sub
+        sub_module_name1 = "model.projed_rgb_patch_embedding"
+        sub_module_name2 = "model.projed_mask_patch_embedding"
+        sub_module_name3 = "model.projed_rgb_fuser_list"
+        prefix1 = sub_module_name1 + "."
+        prefix2 = sub_module_name2 + "."
+        prefix3 = sub_module_name3 + "."  
+        submodule1_state_dict = {k[len(prefix1):]: v for k, v in full_state_dict.items() if k.startswith(prefix1)}
+        submodule2_state_dict = {k[len(prefix2):]: v for k, v in full_state_dict.items() if k.startswith(prefix2)}
+        submodule3_state_dict = {k[len(prefix3):]: v for k, v in full_state_dict.items() if k.startswith(prefix3)}
+        merged_state = {}
+        # 给每个子模块加上对应的前缀，匹配 warp_cond_embedder() 的命名空间
+        for k, v in submodule1_state_dict.items():
+            merged_state[f'projed_rgb_patch_embedding.{k}'] = v.clone()
+
+        for k, v in submodule2_state_dict.items():
+            merged_state[f'projed_mask_patch_embedding.{k}'] = v.clone()
+
+        for k, v in submodule3_state_dict.items():
+            merged_state[f'projed_rgb_fuser_list.{k}'] = v.clone()
+        print(merged_state)
+        # warp_cond_embedder_state_dict = 
+        # model.warp_cond_embedder = WarpCondEmbedder(transformer=model) # random init
+        # model.warp_cond_embedder.load_state_dict(merged_state)
+
+        # NOTE (rcw): Here seems have another way to avoid inject new model after FSDP init, which will cause the "Non-root FSDP instance's `_is_root`" error.
+        # Since full_state_dict already contains all the parameters, we can manually modify the state_dict's keys (add warp_cond_embedder. prefix for submodules' keys) to three submodules.
+        # Then save the this state_dict directly. Don't need to save the with save_pretrained outside this call.
+
+    def post_save(self):
+        model = self.model
+        if hasattr(model, "module"):
+            model = model.module
+        del model.warp_cond_embedder

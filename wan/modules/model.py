@@ -1,13 +1,12 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import math
 import copy
-
 import torch
 import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 from einops import repeat
-
+from collections import OrderedDict
 from .attention import flash_attention
 
 __all__ = ['WanModel']
@@ -272,7 +271,7 @@ WAN_CROSSATTENTION_CLASSES = {
     'i2v_cross_attn': WanI2VCrossAttention,
 }
 
-
+# check1
 class WanAttentionBlock(nn.Module):
 
     def __init__(self,
@@ -342,8 +341,6 @@ class WanAttentionBlock(nn.Module):
 
         if if_warp_cond and cond_process_layer is not None and projed_rgb_latents is not None and projed_mask_latents is not None:
             x = cond_process_layer(projed_rgb_latents, x, projed_mask_latents)
-            # print("Step5_keypoints_attention:",projed_rgb_latents.dtype,x.dtype )
-            # x = x.to(torch.bfloat16)
 
         # self-attention
         y = self.self_attn(
@@ -557,11 +554,14 @@ class WarpCondEmbedder(torch.nn.Module):
             # if the transformer is Wan2.1-14B I2V or Wan2.1-1.3B I2V, copy the first 16 channels of the original patch embedding
             self.projed_rgb_patch_embedding = torch.nn.Conv3d(16, transformer.patch_embedding.out_channels, kernel_size=transformer.patch_embedding.kernel_size, stride=transformer.patch_embedding.stride)
             # copy from the first 16 channels of 36 channels, copy the original patch embedding
-            self.projed_rgb_patch_embedding.weight.data.copy_(
-                original_patch_embedding.weight.data[:, :16, :, :, :]
-            )
-            self.projed_rgb_patch_embedding.bias.data.zero_()
+            # print(original_patch_embedding.weight.data.shape)
 
+            # self.projed_rgb_patch_embedding.weight.data.copy_(
+            #     original_patch_embedding.weight.data[:, :16, :, :, :]
+            # )
+            
+            self.projed_rgb_patch_embedding.weight.data.zero_()
+            self.projed_rgb_patch_embedding.bias.data.zero_()
 
         # self.projed_mask_patch_embedding = copy.deepcopy(original_patch_embedding)
         if transformer.config.out_dim == 48:
@@ -650,6 +650,11 @@ class WarpCondEmbedder(torch.nn.Module):
         # permute_idx = permute_idx.tolist()
         # self.projed_ptmap_fuser_list = torch.nn.ModuleList([self.projed_ptmap_fuser_list[i] for i in permute_idx])
         # self.projed_rgb_fuser_list = torch.nn.ModuleList([self.projed_rgb_fuser_list[i] for i in permute_idx])
+        
+        # else:
+        #     self.projed_rgb_patch_embedding = projed_rgb_patch_embedding
+        #     self.projed_mask_patch_embedding = projed_mask_patch_embedding
+        #     self.projed_rgb_fuser_list = projed_rgb_fuser_list
 
     def forward(self, projed_rgb_fuser, projed_rgb, hidden_states_rgb_noisy, projed_mask_latents):
         if isinstance(projed_rgb_fuser, torch.nn.Identity):
@@ -687,7 +692,7 @@ class WanModel(ModelMixin, ConfigMixin):
                  qk_norm=True,
                  cross_attn_norm=True,
                  eps=1e-6,
-                 if_warp_cond=True):
+                 if_warp_cond=False):
         r"""
         Initialize the diffusion model backbone.
 
@@ -785,7 +790,7 @@ class WanModel(ModelMixin, ConfigMixin):
         self.init_weights()
 
         if if_warp_cond:
-            self.warp_cond_embedder = WarpCondEmbedder(self)
+            self.warp_cond_embedder = WarpCondEmbedder(transformer=self)
             self.if_warp_cond = True
         else:
             self.warp_cond_embedder = None
@@ -860,7 +865,7 @@ class WanModel(ModelMixin, ConfigMixin):
         if self.freqs.device != device:
             self.freqs = self.freqs.to(device)
 
-        # XWY
+        #
         if y is not None:
             x = [torch.cat([u.squeeze(0), v], dim=0) for u, v in zip(x, y)]
 
@@ -879,11 +884,9 @@ class WanModel(ModelMixin, ConfigMixin):
         # process the warped control signals
         if self.if_warp_cond:
             if projed_rgb_latents is not None and projed_mask_latents is not None:
-                # print("warp_cond_embedder weights shape:",self.projed_rgb_patch_embedding.weight.shape)
-                # print("warp_cond_embedder input shape:",projed_rgb_latents.shape)
                 projed_rgb_latents = self.projed_rgb_patch_embedding(projed_rgb_latents)
                 projed_rgb_latents = projed_rgb_latents.flatten(2).transpose(1, 2)
-                projed_mask_latents = self.projed_mask_patch_embedding(projed_mask_latents) # xwy:need: .to(torch.float32)
+                projed_mask_latents = self.projed_mask_patch_embedding(projed_mask_latents)
                 projed_mask_latents = projed_mask_latents.flatten(2).transpose(1, 2)
             # else:
             #     # pseudo zero gradient to avoid empty gradient of DDP gather
@@ -896,11 +899,9 @@ class WanModel(ModelMixin, ConfigMixin):
 
 
         # time embeddings
-        # with amp.autocast(dtype=torch.float32):
         e = self.time_embedding(
             sinusoidal_embedding_1d(self.freq_dim, t).type_as(x))
         e0 = self.time_projection(e).unflatten(1, (6, self.dim))
-        # assert e.dtype == torch.float32 and e0.dtype == torch.float32
 
         # context
         context_lens = None
@@ -910,7 +911,7 @@ class WanModel(ModelMixin, ConfigMixin):
                     [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
                 for u in context
             ]))
-
+        # img clip feature
         if clip_fea is not None:
             context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
             context = torch.concat([context_clip, context], dim=1)
@@ -946,7 +947,7 @@ class WanModel(ModelMixin, ConfigMixin):
 
         gan_idx = 0
         for ii, block in enumerate(self.blocks):
-            if ii < len(self.projed_rgb_fuser_list):
+            if self.projed_rgb_fuser_list is not None and ii < len(self.projed_rgb_fuser_list):
                 kwargs['cond_process_layer'] = self.projed_rgb_fuser_list[ii]
             else:
                 kwargs['cond_process_layer'] = None

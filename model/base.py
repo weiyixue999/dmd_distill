@@ -32,18 +32,28 @@ class BaseModel(nn.Module):
         self.generator_name = getattr(args, "generator_name", "Wan2.1-T2V-14B")
 
         # generator/real/fake model的初始化
-        self.generator = WanDiffusionWrapper(
-            **getattr(args, "model_kwargs", {}),
-            model_name=self.generator_name,
-            is_causal=self.is_causal
-        )
-        self.generator.model.requires_grad_(True)
+        if args.test:
+            self.generator = WanDiffusionWrapper(
+                **getattr(args, "model_kwargs", {}),
+                model_name=self.generator_name,
+                is_causal=self.is_causal,
+                if_warp_condition=args.if_warp_condition
+            )   
+            self.generator.model.requires_grad_(False)  
+        else:       
+            self.generator = WanDiffusionWrapper(
+                **getattr(args, "model_kwargs", {}),
+                model_name=self.generator_name,
+                is_causal=self.is_causal,
+                if_warp_condition=args.if_warp_condition
+            )
+            self.generator.model.requires_grad_(True)
 
-        self.real_score = WanDiffusionWrapper(model_name=self.real_model_name, is_causal=False)
-        self.real_score.model.requires_grad_(False)
+            self.real_score = WanDiffusionWrapper(model_name=self.real_model_name, is_causal=False,if_warp_condition=args.if_warp_condition)
+            self.real_score.model.requires_grad_(False)
 
-        self.fake_score = WanDiffusionWrapper(model_name=self.fake_model_name, is_causal=False)
-        self.fake_score.model.requires_grad_(True)
+            self.fake_score = WanDiffusionWrapper(model_name=self.fake_model_name, is_causal=False,if_warp_condition=args.if_warp_condition)
+            self.fake_score.model.requires_grad_(True)
 
         self.text_encoder = WanTextEncoder(model_name=self.generator_name)
         self.text_encoder.requires_grad_(False)
@@ -185,7 +195,9 @@ class SelfForcingModel(BaseModel):
             pred_image_or_video_last_21 = torch.cat([image_latent, pred_image_or_video[:, -20:, ...]], dim=1)
         else:
             pred_image_or_video_last_21 = pred_image_or_video
-
+            # print(pred_image_or_video_last_21.shape)
+            # print(y[0].shape)
+            # torch.cat([image_latent, pred_image_or_video[:, -20:, ...]], dim=1)
         if num_generated_frames != min_num_frames:
             # Currently, we do not use gradient for the first chunk, since it contains image latents
             gradient_mask = torch.ones_like(pred_image_or_video_last_21, dtype=torch.bool)

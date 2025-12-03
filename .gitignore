@@ -1,6 +1,18 @@
+# 忽略大文件和模型
 wan_models/
-modelPI3/Pi3/
-example_data*/
-logs/
-*.mp4
+valid_data_DL10K/
 valid_data/
+some_results/
+modelPI3/Pi3/ckpt/Pi3/model.safetensors
+
+# Python 缓存
+*.pyc
+__pycache__/
+
+# Jupyter 检查点
+.ipynb_checkpoints/
+
+# 其他缓存/日志
+logs/
+logs_for_evaluate/
+checkpoints/

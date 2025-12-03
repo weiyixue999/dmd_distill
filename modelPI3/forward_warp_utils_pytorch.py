@@ -492,7 +492,7 @@ def project_points(world_points: torch.Tensor, w2c: torch.Tensor, intrinsic: tor
     world_points_homo = torch.cat([world_points, ones_4d], dim=3)  # (b, h, w, 4, 1)
 
     # Apply transformation2 to convert world points to camera space
-    trans_4d = w2c[:, None, None]  # (b, 1, 1, 4, 4)
+    trans_4d = w2c[:, None, None]  # (b, 1, 1, 4, 4)  
     camera_points_homo = torch.matmul(trans_4d, world_points_homo)  # (b, h, w, 4, 1)
 
     # Remove homogeneous coordinate and project to image plane

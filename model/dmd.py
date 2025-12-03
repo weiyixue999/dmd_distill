@@ -14,6 +14,7 @@ class DMD(SelfForcingModel):
         in the forward pass.
         """
         super().__init__(args, device)
+        self.args = args
         self.num_frame_per_block = getattr(args, "num_frame_per_block", 1)
         self.same_step_across_blocks = getattr(args, "same_step_across_blocks", True)
         self.num_training_frames = getattr(args, "num_training_frames", 21)
@@ -26,7 +27,8 @@ class DMD(SelfForcingModel):
             self.generator.model.independent_first_frame = True
         if args.gradient_checkpointing:
             self.generator.enable_gradient_checkpointing()
-            self.fake_score.enable_gradient_checkpointing()
+            if not args.test:
+                self.fake_score.enable_gradient_checkpointing()
 
         # this will be init later with fsdp-wrapped modules
         self.inference_pipeline: SelfForcingTrainingPipeline = None
@@ -76,6 +78,12 @@ class DMD(SelfForcingModel):
             - kl_log_dict: a dictionary containing the intermediate tensors for logging.
         """
         # Step 1: Compute the fake score
+        if self.args.ablation:
+            # train_cfg是不带cfg 只有负提示词
+            if self.args.train_cfg:
+                conditional_dict = unconditional_dict
+                project_imgs = None
+                project_masks = None
         _, pred_fake_image_cond = self.fake_score(
             noisy_image_or_video=noisy_image_or_video,
             conditional_dict=conditional_dict,
@@ -86,7 +94,7 @@ class DMD(SelfForcingModel):
             project_masks = project_masks
         )
 
-        # guidance_scale = 0.0 in our dmd forward process
+        # guidance_scale = 0.0 in our dmd forward process(always)
         if self.fake_guidance_scale != 0.0:
             _, pred_fake_image_uncond = self.fake_score(
                 noisy_image_or_video=noisy_image_or_video,
@@ -106,6 +114,7 @@ class DMD(SelfForcingModel):
         # Step 2: Compute the real score
         # We compute the conditional and unconditional prediction
         # and add them together to achieve cfg (https://arxiv.org/abs/2207.12598)
+
         _, pred_real_image_cond = self.real_score(
             noisy_image_or_video=noisy_image_or_video,
             conditional_dict=conditional_dict,
@@ -125,10 +134,15 @@ class DMD(SelfForcingModel):
             project_imgs = None,
             project_masks = None
         )
-
-        pred_real_image = pred_real_image_uncond + (
-            pred_real_image_cond - pred_real_image_uncond
-        ) * self.real_guidance_scale
+        if self.args.ablation:
+            if self.args.train_cfg:
+                pred_real_image = pred_real_image_uncond
+            else:
+                pred_real_image = pred_real_image_cond
+        else:
+            pred_real_image = pred_real_image_uncond + (
+                pred_real_image_cond - pred_real_image_uncond
+            ) * self.real_guidance_scale            
 
         # Step 3: Compute the DMD gradient (DMD paper eq. 7).
         grad = (pred_fake_image - pred_real_image)
@@ -146,6 +160,14 @@ class DMD(SelfForcingModel):
             "timestep": timestep.detach()
         }
 
+    def compute_regression_loss(self,gt,pred):
+        # normalizer = torch.abs(gt).mean(dim=[1, 2, 3, 4], keepdim=True)
+        regre_loss = 0.5 * F.mse_loss(gt.double(), pred.double(), reduction="mean")
+        # 理论上，不同程度noise不一样，应该根据time-step来赋予一定的权重
+        # 训练后期加大regress loss，避免dmd的结果太离谱来提供一定的约束
+        # regression loss should be treated as regularization
+        return regre_loss
+        
     def compute_distribution_matching_loss(
         self,
         image_or_video: torch.Tensor,
@@ -250,16 +272,51 @@ class DMD(SelfForcingModel):
             - generator_log_dict: a dictionary containing the intermediate tensors for logging.
         """
         # Step 1: Unroll generator to obtain fake videos
+        if self.args.ablation:
+            # train_cfg是不带cfg 只有负提示词
+            if self.args.train_cfg:
+                conditional_dict = unconditional_dict
+                project_imgs = None # 传进来的就是None其实
+                project_masks = None
         pred_image, gradient_mask, denoised_timestep_from, denoised_timestep_to = self._run_generator(
             image_or_video_shape=image_or_video_shape,
             conditional_dict=conditional_dict,
-            initial_latent=initial_latent, # 这里好像用不到
+            initial_latent=initial_latent, # 这里用不到
             clip_fea=clip_fea,
             y=y,
             project_imgs = project_imgs,
             project_masks = project_masks
         )
 
+        #  直接regression loss
+        if clean_latent is not None:
+            # get cur timestep and shift time based on config
+            cur_generated_timestep = denoised_timestep_to
+            if self.timestep_shift > 1:
+                warped_timestep = self.timestep_shift * \
+                    (cur_generated_timestep / 1000) / (1 + (self.timestep_shift - 1) * (cur_generated_timestep / 1000)) * 1000
+            
+            # TODO(xwy): Hard Code, need to be changed in the future
+            warped_timestep = torch.full(
+                        (1, 21),  # 指定形状
+                        fill_value=warped_timestep,
+                        device=self.device,
+                        dtype=torch.long
+                    )
+
+            # pred_img.shape,clean_latent:[1, 21, 16, 28, 48][1, 16, 21, 28, 48]
+            gt_image = self.scheduler.add_noise(
+                clean_latent.flatten(0, 1),
+                torch.randn_like(clean_latent.flatten(0, 1)),
+                warped_timestep.flatten(0, 1)
+            ).unflatten(0, image_or_video_shape[:2])
+            regression_loss = self.compute_regression_loss(pred_image,gt_image)
+            # print("cur_step and cur loss:",cur_generated_timestep,regression_loss)
+        else:
+            regression_loss = 0.0
+
+
+        # print(denoised_timestep_from, denoised_timestep_to)
         # Step 2: Compute the DMD loss
         dmd_loss, dmd_log_dict = self.compute_distribution_matching_loss(
             image_or_video=pred_image,
@@ -276,8 +333,11 @@ class DMD(SelfForcingModel):
         # print("dmd_loss:", dmd_loss)
 
         del pred_image, gradient_mask, denoised_timestep_from, denoised_timestep_to
+        # if gt_image is not None:
+        #     del gt_image
 
-        return dmd_loss, dmd_log_dict
+        return dmd_loss, regression_loss, dmd_log_dict
+    
     # critic loss for fake model
     def critic_loss(
         self,
@@ -308,6 +368,12 @@ class DMD(SelfForcingModel):
 
         # Step 1: Run generator on backward simulated noisy input
         with torch.no_grad():
+            if self.args.ablation:
+                # train_cfg是不带cfg 只有负提示词
+                if self.args.train_cfg:
+                    conditional_dict = unconditional_dict
+                    project_imgs = None
+                    project_masks = None            
             generated_image, _, denoised_timestep_from, denoised_timestep_to = self._run_generator(
                 image_or_video_shape=image_or_video_shape,
                 conditional_dict=conditional_dict,
@@ -333,6 +399,7 @@ class DMD(SelfForcingModel):
         if self.timestep_shift > 1:
             critic_timestep = self.timestep_shift * \
                 (critic_timestep / 1000) / (1 + (self.timestep_shift - 1) * (critic_timestep / 1000)) * 1000
+        # print(critic_timestep.shape,critic_timestep,1111111111111111111)
 
         critic_timestep = critic_timestep.clamp(self.min_step, self.max_step)
 
@@ -342,7 +409,14 @@ class DMD(SelfForcingModel):
             critic_noise.flatten(0, 1),
             critic_timestep.flatten(0, 1)
         ).unflatten(0, image_or_video_shape[:2])
-
+        
+        #
+        if self.args.ablation:
+            # train_cfg是不带cfg 只有负提示词
+            if self.args.train_cfg:
+                conditional_dict = unconditional_dict
+                project_imgs = None
+                project_masks = None
         _, pred_fake_image = self.fake_score(
             noisy_image_or_video=noisy_generated_image,
             conditional_dict=conditional_dict,
@@ -351,7 +425,6 @@ class DMD(SelfForcingModel):
             y=y,
             project_imgs = project_imgs,
             project_masks = project_masks            
-            
         )
 
         # Step 3: Compute the denoising loss for the fake critic

@@ -96,7 +96,6 @@ class BidirectionalTrainingPipeline(torch.nn.Module):
                     project_masks = project_masks
                 )  # [B, F, C, H, W]
                 break
-
         if exit_flags[0] == len(self.denoising_step_list) - 1:
             denoised_timestep_to = 0
             denoised_timestep_from = 1000 - torch.argmin(
@@ -106,5 +105,6 @@ class BidirectionalTrainingPipeline(torch.nn.Module):
                 (self.scheduler.timesteps.cuda() - self.denoising_step_list[exit_flags[0] + 1].cuda()).abs(), dim=0).item()
             denoised_timestep_from = 1000 - torch.argmin(
                 (self.scheduler.timesteps.cuda() - self.denoising_step_list[exit_flags[0]].cuda()).abs(), dim=0).item()
+        # print(denoised_timestep_from, denoised_timestep_to,11111111111111111111111111111)
 
         return denoised_pred, denoised_timestep_from, denoised_timestep_to

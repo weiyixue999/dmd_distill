@@ -37,7 +37,6 @@ class TextDataset(Dataset):
             batch["extended_prompts"] = self.extended_prompt_list[idx]
         return batch
 
-
 class TextFolderDataset(Dataset):
     def __init__(self, data_path, max_count=30000):
         self.texts = []
@@ -56,7 +55,6 @@ class TextFolderDataset(Dataset):
 
     def __getitem__(self, idx):
         return {"prompts": self.texts[idx], "idx": idx}
-
 
 class ODERegressionLMDBDataset(Dataset):
     def __init__(self, data_path: str, max_pair: int = int(1e8)):
@@ -91,7 +89,6 @@ class ODERegressionLMDBDataset(Dataset):
             "prompts": prompts,
             "ode_latent": torch.tensor(latents, dtype=torch.float32)
         }
-
 
 class ShardingLMDBDataset(Dataset):
     def __init__(self, data_path: str, max_pair: int = int(1e8)):
@@ -176,7 +173,6 @@ class ShardingLMDBDataset(Dataset):
     
         # 保留regression的接口的话就需要先进行一下vae encode video
         # 直接弃用regression loss就直接None就可以，self-forcing plus里面没有用到这个ode_latent
-
 
 class TextImagePairDataset(Dataset):
     def __init__(
@@ -341,8 +337,7 @@ class OurCustomDataset_RE10K(Dataset):
             video_name = self.meta_data[i]["clip_name"]
             video_path = os.path.join(self.data_path,self.meta_data[i]["clip_path"],video_name+".mp4")
             project_imgs, project_masks, first_frame = self.Pi3_model.forward(video_path)
-            self.warp_result.append([project_imgs, project_masks, first_frame])
-            
+            self.warp_result.append([project_imgs, project_masks, first_frame])         
     def __len__(self):
         return len(self.meta_data)
     def __getitem__(self, idx):
@@ -351,9 +346,6 @@ class OurCustomDataset_RE10K(Dataset):
         video_name = self.meta_data[idx]["clip_name"]
         video_path = os.path.join(self.data_path,self.meta_data[idx]["clip_path"],video_name+".mp4")
         video = self.video_to_tensor(video_path)
-        # 得到project_imgs project_masks first_frame
-        # project_imgs, project_masks, first_frame = self.Pi3_model.forward(video_path)
-        # project_imgs, project_masks, first_frame = self.warp_result[idx]
 
         return {
             "prompts": prompts,
@@ -369,7 +361,9 @@ class OurCustomDataset_RE10K(Dataset):
 class OurCustomDataset_RE10K_Valid(Dataset):
     def __init__(self,data_path,device=torch.device("cuda:0"), dtype = torch.bfloat16,warp_op_size = [224, 384],target_frame_num = 81):
         self.data_path = "/mnt/petrelfs/renchengwei/Self-Forcing-Plus/valid_data" #data_path
+        self.data_path2 = data_path
         self.json_path = os.path.join(self.data_path,"annotations","train.json")
+        self.json_path2 = os.path.join(self.data_path2,"annotations","train.json")
         # self.Pi3_model = Pi3_model(device=device,dtype=dtype,warp_op_size = warp_op_size)
         self.target_img_size = warp_op_size
         self.target_frame_num = target_frame_num
@@ -434,7 +428,11 @@ class OurCustomDataset_RE10K_Valid(Dataset):
 
     def _json_load(self):
         with open(self.json_path, "r", encoding="utf-8") as f:
-            self.meta_data = json.load(f)
+            self.meta_data1 = json.load(f)
+        with open(self.json_path2,"r", encoding="utf-8") as f:
+            self.meta_data2 = json.load(f)[-50:]
+        self.meta_data = self.meta_data1+self.meta_data2
+        # self.meta_data = self.meta_data
             # self.meta_data = self.meta_data[-10:]
             # print(len(self.meta_data))
     def _pre_compute_warp(self):
@@ -451,6 +449,8 @@ class OurCustomDataset_RE10K_Valid(Dataset):
         # video
         video_name = self.meta_data[idx]["clip_name"]
         video_path = os.path.join(self.data_path,self.meta_data[idx]["clip_path"],video_name+".mp4")
+        if not os.path.exists(video_path):
+            video_path = os.path.join(self.data_path2,self.meta_data[idx]["clip_path"],video_name+".mp4")
         video = self.video_to_tensor(video_path)
         # 得到project_imgs project_masks first_frame
         # project_imgs, project_masks, first_frame = self.Pi3_model.forward(video_path)
@@ -461,6 +461,109 @@ class OurCustomDataset_RE10K_Valid(Dataset):
             "video": video,
             "ode_latent": 0, # dummy
         }
+
+class OurCustomDataset_DL10K_Valid(Dataset):
+    def __init__(self,data_path = "/mnt/petrelfs/renchengwei/Self-Forcing-Plus/valid_data_DL10K",device=torch.device("cuda:0"), dtype = torch.bfloat16,warp_op_size = [224, 384],target_frame_num = 81):
+        self.data_path = data_path #data_path
+        self.json_path = os.path.join(self.data_path,"annotations","train.json")
+        # self.Pi3_model = Pi3_model(device=device,dtype=dtype,warp_op_size = warp_op_size)
+        self.target_img_size = warp_op_size
+        self.target_frame_num = target_frame_num
+        self.warp_result = []
+        self._json_load()
+        # self._pre_compute_warp()
+
+    def video_to_tensor(self, video_path):
+        """
+        将单个视频转换为形状为 (b=1, v=81, 3, h, w) 的PyTorch张量。
+        若帧数不足81，则复制后几帧补齐；若帧数超过81，则随机丢弃多余帧。
+        
+        参数:
+            video_path: 视频文件路径
+            target_size: 可选，(h, w)，指定帧的目标尺寸
+            target_frames: 目标帧数，默认81
+        
+        返回:
+            tensor: 形状为 (1, target_frames, 3, h, w) 的张量，范围 [0, 1]，float32
+            frame_count: 原始视频的总帧数
+        """
+        target_size = self.target_img_size
+        target_frames = self.target_frame_num
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise ValueError(f"无法打开视频文件: {video_path}")
+        
+        frames = []
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            if target_size is not None:
+                h, w = target_size
+                frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
+            frames.append(frame)
+        
+        cap.release()
+        frame_count = len(frames)
+        
+        if frame_count == 0:
+            raise ValueError("视频中未读取到任何帧")
+        
+        # 调整帧数
+        if frame_count < target_frames:
+            # 复制最后几帧补齐
+            while len(frames) < target_frames:
+                frames.append(frames[-1])
+            # return None
+        elif frame_count > target_frames:
+            # 先选择前250帧
+            frames = frames[:400]
+            frame_count = len(frames)
+            # 随机丢弃多余帧
+            selected_indices = sorted(random.sample(range(frame_count), target_frames))
+            frames = [frames[i] for i in selected_indices]
+        
+        # 转换为张量
+        frames_np = np.stack(frames, axis=0)  # (v, h, w, 3)
+        frames_tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).float() / 255.0
+        # final_tensor = frames_tensor.unsqueeze(0)  # (1, v, 3, h, w)
+        
+        return frames_tensor
+
+    def _json_load(self):
+        with open(self.json_path, "r", encoding="utf-8") as f:
+            self.meta_data = json.load(f)
+        # self.meta_data = self.meta_data
+            # self.meta_data = self.meta_data[-10:]
+            # print(len(self.meta_data))
+    def _pre_compute_warp(self):
+        for i in tqdm(range(len(self.meta_data)), desc="Precompute Warp Result"):
+            video_name = self.meta_data[i]["clip_name"]
+            video_path = os.path.join(self.data_path,self.meta_data[i]["clip_path"],video_name+".mp4")
+            project_imgs, project_masks, first_frame = self.Pi3_model.forward(video_path)
+            self.warp_result.append([project_imgs, project_masks, first_frame])
+            
+    def __len__(self):
+        return len(self.meta_data)
+    def __getitem__(self, idx):
+        prompts = self.meta_data[idx]["caption"]
+        # video
+        video_name = self.meta_data[idx]["clip_name"]
+        video_path = os.path.join(self.data_path,self.meta_data[idx]["clip_path"],video_name+".mp4")
+        if not os.path.exists(video_path):
+            video_path = os.path.join(self.data_path2,self.meta_data[idx]["clip_path"],video_name+".mp4")
+        video = self.video_to_tensor(video_path)
+        # 得到project_imgs project_masks first_frame
+        # project_imgs, project_masks, first_frame = self.Pi3_model.forward(video_path)
+        # project_imgs, project_masks, first_frame = self.warp_result[idx]
+
+        return {
+            "prompts": prompts,
+            "video": video,
+            "ode_latent": 0, # dummy
+        }
+
 
 
 def cycle(dl):

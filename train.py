@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--logdir", type=str, default="", help="Path to the directory to save logs")
     parser.add_argument("--wandb-save-dir", type=str, default="", help="Path to the directory to save wandb logs")
     parser.add_argument("--disable-wandb", action="store_true")
+    parser.add_argument("--debug", action="store_true")
 
     args = parser.parse_args()
 
@@ -29,6 +30,17 @@ def main():
     config.logdir = args.logdir
     config.wandb_save_dir = args.wandb_save_dir
     config.disable_wandb = args.disable_wandb
+    config.debug = args.debug
+
+    if config.ablation:
+        if config.ablation_model_1:
+            # 使用cfg但是w/o warped condition
+            config.train_cfg = True
+            config.if_warp_condition = False
+        if config.ablation_model_2:
+            # 不使用cfg但w/ warped condition
+            config.train_cfg = False
+            config.if_warp_condition = True
 
     if config.trainer == "diffusion":
         trainer = DiffusionTrainer(config)

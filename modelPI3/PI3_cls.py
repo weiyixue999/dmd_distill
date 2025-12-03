@@ -16,7 +16,8 @@ import utils3d
 import random
 import cv2
 import numpy as np
-
+import torchvision.transforms.functional as TF
+from generate_traj.generate_traj import Spiral
 # def video_to_tensor(video_path, target_size=None):
 #     """
 #     将单个视频转换为形状为 (b=1, v, 3, h, w) 的PyTorch张量
@@ -112,6 +113,7 @@ def video_to_tensor(video_path, target_size=None, target_frames=81):
         while len(frames) < target_frames:
             frames.append(frames[-1])
     elif frame_count > target_frames:
+        # frames = frames[:target_frames]
         # 随机丢弃多余帧
         selected_indices = sorted(random.sample(range(frame_count), target_frames))
         frames = [frames[i] for i in selected_indices]
@@ -141,7 +143,7 @@ class Pi3_model():
         self.Pi3_model.requires_grad_(False)
         
     
-    def forward(self,video):
+    def forward(self,video,spiral=False):
         # Resize the map to fit the patch operation, the spatial dim should be divisible by 14
         # video = video_to_tensor(video_path, target_size=self.warp_op_size)
         
@@ -179,6 +181,7 @@ class Pi3_model():
         conf_masks = torch.sigmoid(conf_wo_sigmoid[..., 0]) > 0.2  # b v h w
         # use recover_focal_shift function from MoGe
         local_points = results["local_points"]
+
         original_height, original_width = local_points.shape[2], local_points.shape[3]
         aspect_ratio = original_width / original_height
         focal, shift = recover_focal_shift(local_points.float(), conf_masks.float())
@@ -190,6 +193,7 @@ class Pi3_model():
         intrinsic[:, :, 1, 1] = intrinsic[:, :, 1, 1] * Pi3_height  # fy
         intrinsic[:, :, 0, 2] = intrinsic[:, :, 0, 2] * Pi3_width  # cx
         intrinsic[:, :, 1, 2] = intrinsic[:, :, 1, 2] * Pi3_height  # cy
+
 
         # convert to current camera's relative coordinates system
         src_c2w = torch.eye(4).unsqueeze(0).unsqueeze(0).repeat(b, 1, 1, 1).to(device=self.device, dtype=c2w.dtype) # b 1 4 4
@@ -257,33 +261,51 @@ class Pi3_model():
         conf = conf[:, :-self.pred_chunk_size*4] if conf is not None else None
         c2w_wo_lc = c2w.clone()
         intrinsic_wo_lc = intrinsic.clone()
+        # print(intrinsic[0][0],11111111111111)
 
         rgb = rgb * 2. - 1. # [-1, 1]
-
+        # print(rgb.shape,ptmap.shape,intrinsic_wo_lc.shape)
+        # torch.Size([1, 1, 3, 224, 384]) torch.Size([1, 1, 3, 224, 384]) torch.Size([1, 81, 3, 3])
         target_view_num = c2w_wo_lc[:, -4*self.pred_chunk_size-1:].shape[1]
         rgb_in = rgb[:, 0:1].expand(-1, target_view_num, -1, -1, -1)
         rgb_in = rearrange(rgb_in, "b v c h w -> (b v) c h w")
         ptmap_in = ptmap[:, 0:1].expand(-1, target_view_num, -1, -1, -1)
         ptmap_in = rearrange(ptmap_in, "b v c h w -> (b v) h w c")
-        c2w_wo_lc_in = rearrange(c2w_wo_lc[:, -4*self.pred_chunk_size-1:], "b v m n -> (b v) m n")
+        c2w_wo_lc_in = rearrange(c2w_wo_lc[:, -4*self.pred_chunk_size-1:], "b v m n -> (b v) m n") # 81 4 4
         w2c_wo_lc_in = torch.linalg.inv(c2w_wo_lc_in.float()).to(dtype=ptmap_in.dtype)
         intrinsic_wo_lc_in = rearrange(intrinsic_wo_lc[:, -4*self.pred_chunk_size-1:], "b v m n -> (b v) m n")
         intrinsic_in = intrinsic[:, 0:1].expand(-1, target_view_num, -1, -1)
         intrinsic_in = rearrange(intrinsic_in, "b v m n -> (b v) m n")
 
+        if spiral:
+            point = ptmap_in[0].reshape(-1,3).float().cpu().numpy()
+            first_pose = c2w_wo_lc_in[0,:,:].float().cpu().numpy()
+            spiral = Spiral(first_pose,point,nframe=81)
+            trajs = spiral()
+            trajs = torch.from_numpy(trajs).to(dtype=torch.float32, device=self.device)
+            rgb_in = rgb_in # rgb_in: 首帧img，扩展成81帧： 81 3 h w。保持不变
+            w2c_wo_lc_in = torch.linalg.inv(trajs).to(dtype=torch.bfloat16) # w2c_wo_lc_in [81, 4, 4]，需要生成的4x4的一个pose矩阵
+            intrinsic_in = intrinsic_in # [81, 3, 3] 首帧进行扩展。保持不变
+            intrinsic_wo_lc_in = intrinsic_in  # [81, 3, 3] 全部帧的内参。通intrinsic_in即可
+            ptmap_in = ptmap_in # [81, 224, 384, 3]首帧进行扩展，保持不变。
+
+        # print(w2c_wo_lc_in.shape,intrinsic_in.shape,intrinsic_wo_lc_in.shape,ptmap_in.shape)
+        # rgb_in: 首帧img，扩展成81帧： 81 3 h w
+        # w2c_wo_lc_in [81, 4, 4]
+
         projed_rgb, mask, _, _, _ = forward_warp(
-            frame1=rgb_in,
+            frame1=rgb_in, #
             mask1=None,
             depth1=None,
             transformation1=None,
-            transformation2=w2c_wo_lc_in,
-            intrinsic1=intrinsic_in,
-            intrinsic2=intrinsic_wo_lc_in,
+            transformation2=w2c_wo_lc_in, #
+            intrinsic1=intrinsic_in, #
+            intrinsic2=intrinsic_wo_lc_in, #
             is_image=True,
             cameraray_filtering=False,
             is_depth=False,
             render_depth=False,
-            world_points1=ptmap_in,
+            world_points1=ptmap_in, #
             foreground_masking=True,
             boundary_mask=torch.ones_like(rgb_in[:, 0], device=rgb_in.device, dtype=torch.bool),
             # mesh_downsample_factor=4 if self.sample_size[0] < 480 else (8 if self.sample_size[0] < 720 else 16),
@@ -301,17 +323,35 @@ class Pi3_model():
 
         res = dict()
         res["project_imgs"] = projed_rgb
-        res["project_masks"] = mask
+        res["project_masks"] = mask # 0代表黑色/空白
         res["first_frame"] = first_frame
+        
         return res 
 
 
 def main():
     P = Pi3_model()
-    video_path = "/mnt/petrelfs/renchengwei/Self-Forcing-Plus/example_data2/videos_test/1.mp4"
+    video_path = "/mnt/petrelfs/renchengwei/Self-Forcing-Plus/valid_data/videos/8.mp4"
+    video_path = video_to_tensor(video_path, target_size=[224,384], target_frames=81)
+    
     # 1 3 17 480 832
-    a,b,c = P.forward(video_path) 
-    print(a.shape,b.shape,c.shape)
+    res = P.forward(video_path,spiral=True) 
+    print(torch.max(res["project_imgs"]),torch.min(res["project_imgs"]))
+    print(torch.max(res["project_masks"]),torch.min(res["project_masks"]))
+    print(torch.max(res["first_frame"]),torch.min(res["first_frame"]))
+    print(res["project_imgs"].shape,res["project_masks"].shape,res["first_frame"].shape)
+    
+
+    video = res["project_imgs"].squeeze(0)  # (3, 81, 224, 384)
+    video = (video + 1) / 2 
+    video = video.permute(1, 2, 3, 0)  # (T, H, W, C)
+    video = video.clamp(0, 1)  # 确保像素范围在[0,1]
+    torchvision.io.write_video("output_video.mp4", (video * 255).byte(), fps=10)
+    mask = res["project_masks"].squeeze(0).squeeze(0)  # (81, 224, 384)
+    mask = mask.unsqueeze(-1).repeat(1, 1, 1, 3)  # (81, 224, 384, 3)
+    mask = mask.clamp(0, 1)
+    torchvision.io.write_video("mask_video.mp4", (mask * 255).byte(), fps=10)
+
 
 if __name__ == "__main__":
     main() 
