@@ -1,6 +1,5 @@
 # 忽略大文件和模型
 wan_models/
-valid_data_DL10K/
 valid_data/
 some_results/
 modelPI3/Pi3/ckpt/Pi3/model.safetensors
